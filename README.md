@@ -129,9 +129,15 @@ all are idle), dimmed when none is open; the glyph's own meter fills with the
 yellow once it is heading past it. The menu opens on a meter for each
 rate-limit window, side by side: how much is used, a fainter fill to where it
 is heading by the reset (`16% → 82%`, once 5% of the window has passed), a
-tick where an even pace would be now,
-how far ahead of or behind that pace it is, when it resets, and for the 5-hour
-window what it has cost so far. The meters are bars or rings, whichever
+tick where an even pace would be now, what that means (`~18% left at reset`,
+or when it is heading past the limit `runs out ~Mon 18:00`), when it resets,
+and for the 5-hour window what it has cost so far. The weekly window's
+forecast learns from your own usage store: what you usually spend in each hour
+of the week over the last six weeks, latest counting most, scaled by how busy
+this week has been and converted to percent at this week's own rate. Until
+there are two weeks to learn from, and for the other windows, it is a straight
+line from the use so far. `cargo run --release -p sl-usage --example
+forecast_backtest` replays past weeks to compare the two. The meters are bars or rings, whichever
 **Meters** is set to in Settings (the gear in the footer opens a small Settings
 window). On the spend line, an **Auto caffeinate** switch (on by default, remembered across
 launches) keeps the Mac from idle-sleeping while any session is working; sessions in

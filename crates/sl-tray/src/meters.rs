@@ -10,7 +10,7 @@
 //! ```text
 //! Session 5h                7% → 33%   Weekly 7d               27% → 53%
 //! ██▒▒▒▒▒▒|▒▒░░░░░░░░░░░░░░░░░░░░░░░   ████████▒▒▒▒▒▒▒▒|░░░░░░░░░░░░░░░░░
-//! 14% behind pace   resets in 3h 56m   24% behind pace   resets Fri 05:00
+//! ~67% left at reset resets in 3h 56m  ~47% left at reset resets Fri 05:00
 //! $21.50 so far · $12.45/hr · $60.10 projected
 //! ```
 //!
@@ -32,7 +32,7 @@ use objc2_foundation::{
 use sl_macos::canvas::{Canvas, CanvasBehavior, ControlCanvas};
 
 use crate::controller::{fill_pill, meter_color, styled};
-use crate::sessions::{self, Tone};
+use crate::sessions::Tone;
 use crate::view_prefs::MeterStyle;
 
 /// Left inset, so the text lines up with the menu rows below.
@@ -41,7 +41,7 @@ pub(crate) const PANEL_RIGHT: f64 = 14.0;
 pub(crate) const PANEL_MIN_WIDTH: f64 = 300.0;
 /// Least space between a left-hand and a right-hand label on one line.
 pub(crate) const PANEL_GAP: f64 = 16.0;
-/// The pace, reset, spend and footer lines: a step below the menu font.
+/// The outlook, reset, spend and footer lines: a step below the menu font.
 pub(crate) const DETAIL_FONT_SIZE: f64 = 12.0;
 const PANEL_BOTTOM: f64 = 6.0;
 
@@ -62,7 +62,7 @@ const RING_DIAMETER: f64 = 56.0;
 const RING_WIDTH: f64 = 6.0;
 /// Between the ring and the text beside it.
 const RING_GAP: f64 = 12.0;
-/// The lines beside a ring: title, projection, pace, reset.
+/// The lines beside a ring: title, projection, outlook, reset.
 const RING_LINES_Y: [f64; 4] = [3.0, 22.0, 38.0, 54.0];
 const RING_PERCENT_SIZE: f64 = 14.0;
 const RINGS_SPEND_Y: f64 = 76.0;
@@ -78,8 +78,9 @@ pub(crate) struct WindowModel {
     pub projected: Option<f64>,
     /// How far through the window the clock is, capped at 100.
     pub elapsed: Option<f64>,
-    /// Usage minus elapsed, in percentage points: positive is ahead of pace.
-    pub pace: Option<f64>,
+    /// Where it is heading, in words: `runs out ~Mon 18:00`, `~25% left at
+    /// reset` (see [`crate::tray_model::outlook_text`]).
+    pub outlook: Option<String>,
     pub tone: Tone,
     pub resets: Option<String>,
     pub spend: Option<String>,
@@ -423,7 +424,7 @@ impl WindowPanel {
             }
         }
         self.pace.setAttributedStringValue(&styled(
-            &model.pace.map(sessions::pace_text).unwrap_or_default(),
+            model.outlook.as_deref().unwrap_or_default(),
             &meter_color(model.tone),
             DETAIL_FONT_SIZE,
             regular,
@@ -712,7 +713,7 @@ struct SlotKey {
     dimmed: bool,
     tone: Tone,
     expired: bool,
-    /// The used, projected and pace texts.
+    /// The used, projected and outlook texts.
     texts: [String; 3],
     resets: Option<String>,
     spend: Option<String>,
@@ -738,7 +739,7 @@ impl SlotKey {
             texts: [
                 shown(Some(model.used)),
                 shown(model.projected),
-                model.pace.map(sessions::pace_text).unwrap_or_default(),
+                model.outlook.clone().unwrap_or_default(),
             ],
             resets: model.resets.clone(),
             spend: model.spend.clone(),
@@ -902,7 +903,7 @@ mod tests {
             used,
             projected: Some(used * 2.0),
             elapsed: Some(elapsed),
-            pace: Some(used - elapsed),
+            outlook: Some(format!("~{:.0}% left at reset", 100.0 - used * 2.0)),
             tone: Tone::Green,
             resets: Some("resets in 3h".into()),
             spend: None,

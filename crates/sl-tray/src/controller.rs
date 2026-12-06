@@ -3134,7 +3134,7 @@ fn bar_image(icon: BarIcon) -> Retained<NSImage> {
             "{description}; {}% of the limit used{}",
             meter.used,
             if meter.over_pace {
-                ", ahead of pace"
+                ", heading past the limit"
             } else {
                 ""
             }
@@ -3327,7 +3327,7 @@ fn preview_slot(
     MeterSlot {
         name: name.into(),
         span: span.into(),
-        model: window_model(&window, window_ms, spend.map(str::to_owned), now),
+        model: window_model(&window, window_ms, None, spend.map(str::to_owned), now),
         dimmed: false,
     }
 }

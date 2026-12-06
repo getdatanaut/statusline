@@ -10,7 +10,9 @@
 use sl_usage::cache::{RefreshMode, UsageTotals};
 use sl_usage::{PricingMap, Source};
 
+use crate::forecast::{self, WeeklyForecast};
 use crate::limits::CodexLimits;
+use crate::predictions;
 use crate::snapshot::{Snapshots, build_snapshots, now_ms};
 
 /// The most time between two refreshes. Events say when a transcript changed;
@@ -24,6 +26,11 @@ pub struct Stores {
     pub claude: UsageTotals,
     pub codex: Option<UsageTotals>,
     codex_limits: CodexLimits,
+    /// The usual week, learned for the weekly window resetting at the first
+    /// field during the hour of the second: it is about finished weeks, so it
+    /// changes only with the window, but a store still filling at launch is
+    /// read again within the hour.
+    usual_week: Option<(i64, i64, Option<Vec<f64>>)>,
 }
 
 fn ring() {
@@ -39,9 +46,45 @@ impl Stores {
                 .ringing(ring),
             codex: None,
             codex_limits: CodexLimits::default(),
+            usual_week: None,
         };
         stores.open_codex_if(crate::view_prefs::codex_available());
         stores
+    }
+
+    /// The forecast for Claude Code's weekly window resetting at
+    /// `resets_at_ms`, as of `now_ms`; `None` without a window ahead or a
+    /// usual week to forecast from.
+    fn weekly_forecast(
+        &mut self,
+        resets_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Option<WeeklyForecast> {
+        const HOUR_MS: i64 = 3_600_000;
+        let resets_at_ms = resets_at_ms.filter(|at| *at > now_ms)?;
+        let hour = now_ms / HOUR_MS;
+        let fresh = self.usual_week.as_ref().is_some_and(|(at, learned, _)| {
+            (at - resets_at_ms).abs() <= 60_000 && *learned == hour
+        });
+        if !fresh {
+            let entries = self
+                .claude
+                .entries_since(forecast::lookback_ms(resets_at_ms));
+            self.usual_week = Some((
+                resets_at_ms,
+                hour,
+                forecast::usual_week(&entries, resets_at_ms, &chrono::Local),
+            ));
+        }
+        let usual = self.usual_week.as_ref()?.2.clone()?;
+        let entries = self
+            .claude
+            .entries_since(resets_at_ms - predictions::WEEKLY_WINDOW_MS);
+        Some(WeeklyForecast {
+            usual,
+            spent: forecast::spent_in_window(&entries, resets_at_ms),
+            resets_at_ms,
+        })
     }
 
     /// Open Codex's store when `installed` and it is not open yet: Codex can
@@ -90,13 +133,24 @@ pub fn load_and_build(stores: &mut Stores, pricing: &PricingMap, rebuild: bool) 
         None => None,
     };
     let fold = std::time::Instant::now();
-    let snapshots = build_snapshots(
+    let mut snapshots = build_snapshots(
         &stores.claude,
         stores.codex.as_ref(),
         capture.as_ref(),
         codex_limits,
         now,
     );
+    // Claude Code's weekly meter shows on the Claude Code and All views.
+    let resets_at = snapshots
+        .claude
+        .rate_limits
+        .and_then(|limits| limits.seven_day)
+        .and_then(|window| window.resets_at_ms);
+    let weekly = stores.weekly_forecast(resets_at, now);
+    if let Some(all) = &mut snapshots.all {
+        all.weekly_forecast.clone_from(&weekly);
+    }
+    snapshots.claude.weekly_forecast = weekly;
     crate::trace(&format!(
         "refresh {:?}, fold {:?}",
         fold.duration_since(start),
@@ -196,6 +250,7 @@ mod tests {
             claude: UsageTotals::empty_for(dir.path(), Source::Claude),
             codex: None,
             codex_limits: CodexLimits::default(),
+            usual_week: None,
         };
         stores.open_codex_if(false);
         assert!(stores.codex.is_none(), "no Codex home: no store");

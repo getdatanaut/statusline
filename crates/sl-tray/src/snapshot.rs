@@ -297,6 +297,11 @@ pub struct Snapshot {
     /// `rate_limits` stays Claude Code's: under All both are shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_limits: Option<LimitsSnapshot>,
+    /// What Claude Code's weekly meter forecasts from (see
+    /// [`crate::forecast`]), on the Claude Code and All snapshots; `None`
+    /// until there is a usual week to forecast from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weekly_forecast: Option<crate::forecast::WeeklyForecast>,
     /// The last [`HISTORY_DAYS`] calendar days, oldest first, ending today.
     /// Days with no usage are present with zeroes: a chart's x axis is time,
     /// and a missing day would close the gap it should show.
@@ -470,6 +475,7 @@ fn assemble(folded: Folded, capture: Option<&LimitsCapture>, now_ms: i64) -> Sna
         current_block: folded.current_block,
         rate_limits: fold_rate_limits(capture),
         codex_limits: None,
+        weekly_forecast: None,
         history,
     }
 }
