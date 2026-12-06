@@ -15,16 +15,19 @@
 //! ```
 //!
 //! The solid fill is what is used, the faint one where it is heading by the
-//! reset, the tick where an even pace would be now. Rings draw the same three
-//! things around a circle, the numbers beside it.
+//! reset, the tick where an even pace would be now. A window heading for its
+//! limit before the reset also has a tick in its own colour where that
+//! happens, on the same clock as the pace tick, and the track after it struck
+//! through with stripes: the time left with nothing left to use. Rings draw
+//! the same things around a circle, the numbers beside it.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSLineCapStyle,
-    NSTextField, NSView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSGraphicsContext,
+    NSLineCapStyle, NSTextField, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
@@ -78,6 +81,9 @@ pub(crate) struct WindowModel {
     pub projected: Option<f64>,
     /// How far through the window the clock is, capped at 100.
     pub elapsed: Option<f64>,
+    /// How far through the window, on the same clock as `elapsed`, it is
+    /// heading to run out: only when that is before the reset.
+    pub runs_out: Option<f64>,
     /// Where it is heading, in words: `runs out ~Mon 18:00`, `~25% left at
     /// reset` (see [`crate::tray_model::outlook_text`]).
     pub outlook: Option<String>,
@@ -107,6 +113,7 @@ pub(crate) struct Meter {
     used: f64,
     projected: Option<f64>,
     elapsed: Option<f64>,
+    runs_out: Option<f64>,
     /// The usage colour; `None` until the first paint.
     tone: Option<Tone>,
     style: MeterStyle,
@@ -162,6 +169,9 @@ impl MeterView {
         if let Some(elapsed) = meter.elapsed {
             write!(out, " clock {elapsed:.0}%").ok();
         }
+        if let Some(runs_out) = meter.runs_out {
+            write!(out, " runs out {runs_out:.0}%").ok();
+        }
         out
     }
 
@@ -205,6 +215,13 @@ fn draw_bar(view: &NSView, meter: Meter) {
                 );
             }
             fill_pill(PANEL_INSET, BAR_Y, width * share(meter.used), BAR_H, &color);
+            if let Some(runs_out) = meter.runs_out {
+                draw_runs_out(
+                    PANEL_INSET + width * share(runs_out),
+                    PANEL_INSET + width,
+                    &color,
+                );
+            }
         }
         if let Some(elapsed) = meter.elapsed {
             let x = (PANEL_INSET + width * share(elapsed) - TICK_W / 2.0).round();
@@ -218,6 +235,41 @@ fn draw_bar(view: &NSView, meter: Meter) {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(tick, 1.0, 1.0).fill();
         }
     }
+}
+
+/// Where a bar runs out, at `x`: the track from there to `end` struck
+/// through in `color`, and a tick of it standing proud of the bar.
+fn draw_runs_out(x: f64, end: f64, color: &NSColor) {
+    /// Between one stripe and the next, along the bar.
+    const STRIPE_STEP: f64 = 4.0;
+    let width = end - x;
+    if width > 0.0 {
+        NSGraphicsContext::saveGraphicsState_class();
+        let radius = (BAR_H / 2.0).min(width / 2.0);
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            NSRect::new(NSPoint::new(x, BAR_Y), NSSize::new(width, BAR_H)),
+            radius,
+            radius,
+        )
+        .addClip();
+        let stripes = NSBezierPath::bezierPath();
+        let mut at = x - BAR_H;
+        while at < end {
+            stripes.moveToPoint(NSPoint::new(at, BAR_Y + BAR_H));
+            stripes.lineToPoint(NSPoint::new(at + BAR_H, BAR_Y));
+            at += STRIPE_STEP;
+        }
+        stripes.setLineWidth(1.5);
+        color.colorWithAlphaComponent(0.8).setStroke();
+        stripes.stroke();
+        NSGraphicsContext::restoreGraphicsState_class();
+    }
+    color.setFill();
+    let tick = NSRect::new(
+        NSPoint::new((x - TICK_W / 2.0).round(), BAR_Y - TICK_OVERHANG),
+        NSSize::new(TICK_W, BAR_H + 2.0 * TICK_OVERHANG),
+    );
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(tick, 1.0, 1.0).fill();
 }
 
 /// A point on a circle, `fraction` of the way round clockwise from the top,
@@ -284,6 +336,16 @@ fn draw_ring(meter: Meter) {
             );
         }
         stroke_arc(center, radius, share(meter.used), &color);
+        if let Some(runs_out) = meter.runs_out {
+            let reach = RING_WIDTH / 2.0 + 2.0;
+            let tick = NSBezierPath::bezierPath();
+            tick.moveToPoint(on_circle(center, radius - reach, share(runs_out)));
+            tick.lineToPoint(on_circle(center, radius + reach, share(runs_out)));
+            tick.setLineWidth(TICK_W);
+            tick.setLineCapStyle(NSLineCapStyle::Round);
+            color.setStroke();
+            tick.stroke();
+        }
     }
     if let Some(elapsed) = meter.elapsed {
         let reach = RING_WIDTH / 2.0 + 2.0;
@@ -448,6 +510,7 @@ impl WindowPanel {
                 used: model.used,
                 projected: model.projected,
                 elapsed: model.elapsed,
+                runs_out: model.runs_out,
                 tone: Some(model.tone),
                 style,
             }
@@ -717,8 +780,8 @@ struct SlotKey {
     texts: [String; 3],
     resets: Option<String>,
     spend: Option<String>,
-    /// Used, projected and elapsed, in tenths of a percent.
-    at: [Option<i64>; 3],
+    /// Used, projected, elapsed and where it runs out, in tenths of a percent.
+    at: [Option<i64>; 4],
 }
 
 impl SlotKey {
@@ -747,6 +810,7 @@ impl SlotKey {
                 Some(tenths(model.used)),
                 model.projected.map(tenths),
                 model.elapsed.map(tenths),
+                model.runs_out.map(tenths),
             ],
         }
     }
@@ -903,6 +967,7 @@ mod tests {
             used,
             projected: Some(used * 2.0),
             elapsed: Some(elapsed),
+            runs_out: None,
             outlook: Some(format!("~{:.0}% left at reset", 100.0 - used * 2.0)),
             tone: Tone::Green,
             resets: Some("resets in 3h".into()),

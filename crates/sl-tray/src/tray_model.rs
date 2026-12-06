@@ -166,6 +166,7 @@ pub(crate) fn window_model(
             used: 0.0,
             projected: None,
             elapsed: None,
+            runs_out: None,
             outlook: None,
             tone: Tone::Dim,
             resets: Some("reset — no reading since".to_owned()),
@@ -182,6 +183,7 @@ pub(crate) fn window_model(
         elapsed: resets_at
             .and_then(|at| predictions::window_elapsed_percent(window_ms, at, now))
             .map(|elapsed| elapsed.min(100.0)),
+        runs_out: runs_out_share(used, outlook, window_ms, resets_at),
         outlook: outlook_text(used, outlook, now),
         tone: sessions::window_tone(used, outlook.is_some_and(|o| heads_over(o.projected))),
         resets: reset_text(resets_at, now),
@@ -221,6 +223,22 @@ pub(crate) fn window_outlook(
                 ),
             })
         })
+}
+
+/// How far through the window it runs out, on the meter's clock: only while
+/// the limit is still ahead and comes before the reset.
+fn runs_out_share(
+    used: f64,
+    outlook: Option<Outlook>,
+    window_ms: i64,
+    resets_at: Option<i64>,
+) -> Option<f64> {
+    if used.round() >= 100.0 {
+        return None;
+    }
+    let resets_at = resets_at?;
+    let at = outlook?.runs_out_at_ms.filter(|at| *at < resets_at)?;
+    predictions::window_elapsed_percent(window_ms, resets_at, at).filter(|share| *share < 100.0)
 }
 
 /// Whether a projection ends past the limit, as it is shown: rounded.
@@ -1175,6 +1193,41 @@ mod tests {
             (model.projected.unwrap() - 300.0).abs() < 0.5,
             "the straight line"
         );
+    }
+
+    #[test]
+    fn the_meter_marks_where_a_window_runs_out_before_its_reset() {
+        // 60% used 40% of the way in: 1.5 points per percent of the window,
+        // so the last 40 points go in another 26.7% of it.
+        let model = window_model(
+            &window(60.0, WEEKLY_WINDOW_MS, 0.4),
+            WEEKLY_WINDOW_MS,
+            None,
+            None,
+            NOW,
+        );
+        let runs_out = model.runs_out.expect("heading over");
+        assert!((runs_out - (40.0 + 40.0 / 1.5)).abs() < 0.1, "{runs_out}");
+        assert!(runs_out > model.elapsed.unwrap(), "ahead of the clock");
+
+        // Lasting to the reset: no mark.
+        let model = window_model(
+            &window(30.0, WEEKLY_WINDOW_MS, 0.4),
+            WEEKLY_WINDOW_MS,
+            None,
+            None,
+            NOW,
+        );
+        assert_eq!(model.runs_out, None);
+        // Already at the limit: the outlook says so, and there is nothing ahead to mark.
+        let model = window_model(
+            &window(100.0, WEEKLY_WINDOW_MS, 0.4),
+            WEEKLY_WINDOW_MS,
+            None,
+            None,
+            NOW,
+        );
+        assert_eq!(model.runs_out, None);
     }
 
     #[test]
