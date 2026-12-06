@@ -122,6 +122,33 @@ pub struct LimitsCapture {
     /// so not one it will present as live.
     pub captured_at_ms: Option<i64>,
     pub rate_limits: Option<RateLimits>,
+    /// Early resets within each window, by window name (`seven_day`): see
+    /// [`Forgiven`]. Absent from captures written before they were kept.
+    #[serde(default)]
+    pub forgiven: std::collections::HashMap<String, Forgiven>,
+}
+
+/// The early resets one window has had: each a drop in its percentage,
+/// `(before, after)`, as `statusline::limits` saw them.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Forgiven {
+    /// Which window they fell in: its reset, epoch ms.
+    pub resets_at_ms: i64,
+    pub drops: Vec<(f64, f64)>,
+}
+
+impl Forgiven {
+    /// The points given back, if these drops are about the window resetting
+    /// at `resets_at_ms` (within a minute: an ISO reset can wobble).
+    pub fn points_for(&self, resets_at_ms: i64) -> f64 {
+        if (self.resets_at_ms - resets_at_ms).abs() > 60_000 {
+            return 0.0;
+        }
+        self.drops
+            .iter()
+            .map(|(before, after)| (before - after).max(0.0))
+            .sum()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

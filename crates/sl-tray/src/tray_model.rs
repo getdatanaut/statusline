@@ -202,11 +202,23 @@ pub(crate) fn window_outlook(
     let used = window.used_percent;
     forecast
         .filter(|forecast| (forecast.resets_at_ms - resets_at).abs() <= 60_000)
-        .and_then(|forecast| forecast.outlook(used, now, &chrono::Local))
+        .and_then(|forecast| forecast.outlook(used, window.forgiven_percent, now, &chrono::Local))
         .or_else(|| {
             Some(Outlook {
-                projected: predictions::window_projection(used, window_ms, resets_at, now)?,
-                runs_out_at_ms: predictions::window_runs_out_at(used, window_ms, resets_at, now),
+                projected: predictions::window_projection(
+                    used,
+                    window.forgiven_percent,
+                    window_ms,
+                    resets_at,
+                    now,
+                )?,
+                runs_out_at_ms: predictions::window_runs_out_at(
+                    used,
+                    window.forgiven_percent,
+                    window_ms,
+                    resets_at,
+                    now,
+                ),
             })
         })
 }
@@ -696,6 +708,7 @@ mod tests {
                     used_percent: used,
                     resets_at_ms: Some(now + resets_in),
                     window_minutes: None,
+                    forgiven_percent: 0.0,
                 };
                 assert_eq!(
                     window_meter(window, length, None, now).0.tone,
@@ -719,6 +732,7 @@ mod tests {
             used_percent,
             resets_at_ms: Some(NOW + sl_core::num::trunc_i64(window_ms as f64 * (1.0 - fraction))),
             window_minutes: None,
+            forgiven_percent: 0.0,
         }
     }
 
@@ -815,6 +829,7 @@ mod tests {
             used_percent: 120.0,
             resets_at_ms: None,
             window_minutes: None,
+            forgiven_percent: 0.0,
         }))));
         assert_eq!(
             meter,
@@ -1080,6 +1095,7 @@ mod tests {
                 used_percent: 7.0,
                 resets_at_ms: None,
                 window_minutes: None,
+                forgiven_percent: 0.0,
             },
             SESSION_WINDOW_MS,
             None,
@@ -1128,6 +1144,22 @@ mod tests {
             (model.projected.unwrap() - 300.0).abs() < 0.5,
             "the straight line"
         );
+    }
+
+    #[test]
+    fn an_early_reset_keeps_the_straight_line_at_what_the_use_cost() {
+        // 99% used 70% of the way in, then reset to 73%: the rest of the week
+        // still goes at 99/70 points per percent of it.
+        let mut weekly = window(73.0, WEEKLY_WINDOW_MS, 0.7);
+        weekly.forgiven_percent = 26.0;
+        let model = window_model(&weekly, WEEKLY_WINDOW_MS, None, None, NOW);
+        let expected = 73.0 + 99.0 / 70.0 * 30.0;
+        assert!(
+            (model.projected.unwrap() - expected).abs() < 0.01,
+            "{:?}",
+            model.projected
+        );
+        assert!(model.outlook.unwrap().starts_with("runs out"));
     }
 
     #[test]

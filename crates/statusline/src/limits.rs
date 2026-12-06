@@ -35,6 +35,15 @@
 //! and replace another. The capture's own date, `captured_at_ms`, is the
 //! newest of them, and only ever moves forward, so the tray never shows a
 //! frozen percentage as live.
+//!
+//! Such a reset is written down too, in `forgiven`: each drop, `[before,
+//! after]`, against the window it fell in. The tray converts the dollars still
+//! to come into percent at the week's own rate, percent used per dollar spent,
+//! and a reset lowers the percent but not the dollars behind it; the drops
+//! give the points back. A reading from before the reset can still surface
+//! once more, from a session idle since then that wakes, and fall again at
+//! that session's next response: a drop from where an earlier one fell from is
+//! that, not a second reset, and is not counted twice.
 
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -61,13 +70,14 @@ pub fn capture_rate_limits(cache_dir: &Path, raw: &str, now_ms: i64) {
     };
     let existing = sl_core::paths::read_json::<Value>(&cache_dir.join(sl_core::paths::LIMITS_FILE));
     let observed = observed_at(&payload, now_ms);
-    let (merged, observed_ms) = keep_newest(rate_limits, observed, existing.as_ref());
+    let (merged, observed_ms, drops) = keep_newest(rate_limits, observed, existing.as_ref());
+    let forgiven = forgiven(&merged, existing.as_ref(), &drops);
     let captured_at = existing
         .as_ref()
         .and_then(|capture| capture.get("captured_at_ms"))
         .and_then(Value::as_i64)
         .map_or(observed, |previous| previous.clamp(observed, now_ms));
-    write_capture(cache_dir, &merged, &observed_ms, captured_at);
+    write_capture(cache_dir, &merged, &observed_ms, &forgiven, captured_at);
 }
 
 /// When the payload's session last heard from the API: its transcript's last
@@ -87,6 +97,25 @@ fn observed_at(payload: &Value, now_ms: i64) -> i64 {
 /// Two `resets_at` this close are the same window: an ISO form can differ in
 /// its fractions of a second from one response to the next.
 const SAME_WINDOW_MS: i64 = 60_000;
+
+/// A fall smaller than this is two sessions' readings arriving out of order,
+/// not a reset.
+const MIN_DROP: f64 = 2.0;
+
+/// A window's percentage, if it says.
+fn window_used(window: &Value) -> Option<f64> {
+    window
+        .get("used_percentage")
+        .or_else(|| window.get("utilization"))?
+        .as_f64()
+}
+
+/// A reading that fell within its window: which, and from what to what.
+struct Drop {
+    key: String,
+    before: f64,
+    after: f64,
+}
 
 /// When a window resets, if it says.
 fn window_reset(window: &Value) -> Option<i64> {
@@ -109,16 +138,18 @@ fn kept_observed(capture: &Value, key: &str) -> Option<i64> {
 
 /// `incoming`, observed at `observed`, verbatim, but with each window that
 /// the `existing` capture holds a newer reading of taken from it instead;
-/// and when each window that results was observed.
+/// when each window that results was observed; and the windows whose newer
+/// reading is lower than the one it replaces.
 fn keep_newest(
     incoming: &Value,
     observed: i64,
     existing: Option<&Value>,
-) -> (Value, Map<String, Value>) {
+) -> (Value, Map<String, Value>, Vec<Drop>) {
     let mut merged = incoming.clone();
     let mut observed_ms = Map::new();
+    let mut drops = Vec::new();
     let Some(out) = merged.as_object_mut() else {
-        return (merged, observed_ms);
+        return (merged, observed_ms, drops);
     };
     let old = existing
         .and_then(|capture| capture.get("rate_limits"))
@@ -136,7 +167,8 @@ fn keep_newest(
         ) else {
             continue;
         };
-        let newer = if (old_reset - new_reset).abs() <= SAME_WINDOW_MS {
+        let same_window = (old_reset - new_reset).abs() <= SAME_WINDOW_MS;
+        let newer = if same_window {
             kept_at > observed
         } else {
             old_reset > new_reset
@@ -144,9 +176,67 @@ fn keep_newest(
         if newer {
             *window = kept.clone();
             observed_ms.insert(key.clone(), kept_at.into());
+        } else if let (true, Some(before), Some(after)) =
+            (same_window, window_used(kept), window_used(window))
+            && before - after >= MIN_DROP
+        {
+            drops.push(Drop {
+                key: key.clone(),
+                before,
+                after,
+            });
         }
     }
-    (merged, observed_ms)
+    (merged, observed_ms, drops)
+}
+
+/// The drops each window of `merged` has had: the `existing` capture's for
+/// the same window, and `drops` -- but not one from where an earlier one fell
+/// from, which is a reading from before that reset surfacing again.
+fn forgiven(merged: &Value, existing: Option<&Value>, drops: &[Drop]) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(windows) = merged.as_object() else {
+        return out;
+    };
+    for (key, window) in windows {
+        let Some(reset) = window_reset(window) else {
+            continue;
+        };
+        let held = existing
+            .and_then(|capture| capture.get("forgiven"))
+            .and_then(|forgiven| forgiven.get(key))
+            .filter(|held| {
+                held.get("resets_at_ms")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|at| (at - reset).abs() <= SAME_WINDOW_MS)
+            });
+        let mut list: Vec<(f64, f64)> = held
+            .and_then(|held| held.get("drops"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|drop| Some((drop.get(0)?.as_f64()?, drop.get(1)?.as_f64()?)))
+            .collect();
+        for drop in drops.iter().filter(|drop| drop.key == *key) {
+            if !list
+                .iter()
+                .any(|(before, _)| (before - drop.before).abs() < 0.5)
+            {
+                list.push((drop.before, drop.after));
+            }
+        }
+        if !list.is_empty() {
+            let drops: Vec<Value> = list
+                .into_iter()
+                .map(|(before, after)| serde_json::json!([before, after]))
+                .collect();
+            out.insert(
+                key.clone(),
+                serde_json::json!({ "resets_at_ms": reset, "drops": drops }),
+            );
+        }
+    }
+    out
 }
 
 /// Write the capture atomically -- the tray reads this file on its own
@@ -155,12 +245,13 @@ fn write_capture(
     cache_dir: &Path,
     rate_limits: &Value,
     observed_ms: &Map<String, Value>,
+    forgiven: &Map<String, Value>,
     now_ms: i64,
 ) {
     // The two key names are the file's whole contract with
     // `sl_core::types::LimitsCapture`; `capture_round_trips_through_the_readers_view`
     // below is what keeps the two ends agreeing.
-    let capture = serde_json::json!({ "captured_at_ms": now_ms, "rate_limits": rate_limits, "observed_ms": observed_ms });
+    let capture = serde_json::json!({ "captured_at_ms": now_ms, "rate_limits": rate_limits, "observed_ms": observed_ms, "forgiven": forgiven });
     sl_core::paths::write_json_atomic(&cache_dir.join(sl_core::paths::LIMITS_FILE), &capture);
 }
 
@@ -361,6 +452,98 @@ mod tests {
             (41.0, 73.0),
             "the reading from before the reset is older"
         );
+    }
+
+    fn forgiven_drops(dir: &Path, key: &str) -> Vec<(f64, f64)> {
+        let written: Value = serde_json::from_str(&read_file(dir).unwrap()).unwrap();
+        written["forgiven"][key]["drops"]
+            .as_array()
+            .map(|drops| {
+                drops
+                    .iter()
+                    .map(|d| (d[0].as_f64().unwrap(), d[1].as_f64().unwrap()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn an_early_reset_is_written_down_once() {
+        let (dir_guard, dir) = temp_dir();
+        let at =
+            |name: &str, minutes: i64| transcript(&dir_guard, name, ANSWERED + minutes * MINUTE);
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 0), 40.0, 1_000, 99.0, 9_000),
+            ANSWERED + MINUTE,
+        );
+        assert!(forgiven_drops(&dir, "seven_day").is_empty());
+        // The reset: 99% to 73%.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 5), 41.0, 1_000, 73.0, 9_000),
+            ANSWERED + 6 * MINUTE,
+        );
+        assert_eq!(forgiven_drops(&dir, "seven_day"), [(99.0, 73.0)]);
+        assert!(
+            forgiven_drops(&dir, "five_hour").is_empty(),
+            "40 to 41 is no drop"
+        );
+        // A session idle since before it wakes: its 99% shows until it answers.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("idle.jsonl", 7), 35.0, 1_000, 99.0, 9_000),
+            ANSWERED + 7 * MINUTE,
+        );
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("idle.jsonl", 8), 42.0, 1_000, 74.0, 9_000),
+            ANSWERED + 8 * MINUTE,
+        );
+        assert_eq!(
+            forgiven_drops(&dir, "seven_day"),
+            [(99.0, 73.0)],
+            "the same reset, not a second"
+        );
+        // A second reset, later in the week, is one.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 20), 42.0, 1_000, 90.0, 9_000),
+            ANSWERED + 20 * MINUTE,
+        );
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 21), 42.0, 1_000, 50.0, 9_000),
+            ANSWERED + 21 * MINUTE,
+        );
+        assert_eq!(
+            forgiven_drops(&dir, "seven_day"),
+            [(99.0, 73.0), (90.0, 50.0)]
+        );
+        // Readings a point apart out of order are not a reset.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("b.jsonl", 22), 42.0, 1_000, 49.0, 9_000),
+            ANSWERED + 22 * MINUTE,
+        );
+        assert_eq!(forgiven_drops(&dir, "seven_day").len(), 2);
+        let capture: LimitsCapture = serde_json::from_str(&read_file(&dir).unwrap()).unwrap();
+        assert!(
+            (capture.forgiven["seven_day"].points_for(9_000_000) - 66.0).abs() < 1e-9,
+            "the reader's view"
+        );
+        assert_eq!(
+            capture.forgiven["seven_day"].points_for(19_000_000),
+            0.0,
+            "another window's"
+        );
+        // The next week starts with none.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 30), 42.0, 1_000, 1.0, 19_000),
+            ANSWERED + 30 * MINUTE,
+        );
+        assert!(forgiven_drops(&dir, "seven_day").is_empty());
     }
 
     #[test]

@@ -323,6 +323,7 @@ fn fold_reading(reading: CodexReading) -> LimitsSnapshot {
         used_percent: window.used_percent,
         resets_at_ms: window.resets_at_ms,
         window_minutes: window.window_minutes,
+        forgiven_percent: 0.0,
     };
     let short = |window: &&CodexWindow| {
         window

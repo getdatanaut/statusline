@@ -3323,6 +3323,7 @@ fn preview_slot(
         used_percent,
         resets_at_ms: Some(now + sl_core::num::trunc_i64(window_ms as f64 * (1.0 - fraction))),
         window_minutes: None,
+        forgiven_percent: 0.0,
     };
     MeterSlot {
         name: name.into(),

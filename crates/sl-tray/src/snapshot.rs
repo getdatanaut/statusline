@@ -224,6 +224,19 @@ pub struct LimitWindow {
     /// Code's windows are the fixed 5 hours and 7 days).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_minutes: Option<u32>,
+    /// Points given back by early resets within this window (see
+    /// [`sl_core::types::Forgiven`]): used up, but no longer counted. What the
+    /// window's use has really cost is `used_percent` plus these.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub forgiven_percent: f64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 /// The status-line hook's rate-limit capture, folded for the title.
@@ -689,24 +702,37 @@ pub(crate) fn fold_rate_limits(capture: Option<&LimitsCapture>) -> Option<Limits
     let rate_limits = capture.rate_limits.as_ref()?;
     Some(LimitsSnapshot {
         captured_at_ms,
-        five_hour: rate_limits.five_hour.as_ref().and_then(fold_limit_window),
-        seven_day: rate_limits.seven_day.as_ref().and_then(fold_limit_window),
+        five_hour: rate_limits
+            .five_hour
+            .as_ref()
+            .and_then(|window| fold_limit_window(window, capture.forgiven.get("five_hour"))),
+        seven_day: rate_limits
+            .seven_day
+            .as_ref()
+            .and_then(|window| fold_limit_window(window, capture.forgiven.get("seven_day"))),
     })
 }
 
 /// One captured window, or `None` when it carries no percentage at all --
 /// which is the only field the title cannot do without.
-fn fold_limit_window(window: &RateLimitWindow) -> Option<LimitWindow> {
+fn fold_limit_window(
+    window: &RateLimitWindow,
+    forgiven: Option<&sl_core::types::Forgiven>,
+) -> Option<LimitWindow> {
     // `used_percentage` first, then `utilization`: the same precedence
     // `statusline::render::rate_limit_segment` applies to the same payload.
     let used_percent = window.used_percent()?;
+    let resets_at_ms = window
+        .resets_at
+        .as_ref()
+        .and_then(sl_core::format::resets_at_ms);
     Some(LimitWindow {
         used_percent,
-        resets_at_ms: window
-            .resets_at
-            .as_ref()
-            .and_then(sl_core::format::resets_at_ms),
+        resets_at_ms,
         window_minutes: None,
+        forgiven_percent: forgiven
+            .zip(resets_at_ms)
+            .map_or(0.0, |(forgiven, at)| forgiven.points_for(at)),
     })
 }
 
@@ -1093,7 +1119,8 @@ mod tests {
             Some(LimitWindow {
                 used_percent: 12.5,
                 resets_at_ms: Some(1_787_580_599_000),
-                window_minutes: None
+                window_minutes: None,
+                forgiven_percent: 0.0,
             })
         );
         assert_eq!(
@@ -1101,8 +1128,28 @@ mod tests {
             Some(LimitWindow {
                 used_percent: 15.0,
                 resets_at_ms: Some(1_787_889_599_000),
-                window_minutes: None
+                window_minutes: None,
+                forgiven_percent: 0.0,
             })
+        );
+    }
+
+    #[test]
+    fn an_early_reset_folds_into_its_window_only() {
+        let folded = fold_rate_limits(Some(&capture(
+            r#"{"captured_at_ms": 1, "rate_limits": {
+                "five_hour": {"used_percentage": 10, "resets_at": 1787580599},
+                "seven_day": {"used_percentage": 73, "resets_at": 1787889599}},
+              "forgiven": {
+                "seven_day": {"resets_at_ms": 1787889599000, "drops": [[99, 73]]},
+                "five_hour": {"resets_at_ms": 1, "drops": [[50, 0]]}}}"#,
+        )))
+        .unwrap();
+        assert_eq!(folded.seven_day.unwrap().forgiven_percent, 26.0);
+        assert_eq!(
+            folded.five_hour.unwrap().forgiven_percent,
+            0.0,
+            "drops from another window"
         );
     }
 
@@ -1118,7 +1165,8 @@ mod tests {
             Some(LimitWindow {
                 used_percent: 12.0,
                 resets_at_ms: Some(1_787_580_599_911),
-                window_minutes: None
+                window_minutes: None,
+                forgiven_percent: 0.0,
             })
         );
         assert_eq!(
@@ -1144,7 +1192,8 @@ mod tests {
             Some(LimitWindow {
                 used_percent: 15.0,
                 resets_at_ms: None,
-                window_minutes: None
+                window_minutes: None,
+                forgiven_percent: 0.0,
             })
         );
     }
@@ -2033,6 +2082,7 @@ mod tests {
                 used_percent: 9.0,
                 resets_at_ms: None,
                 window_minutes: Some(10_080),
+                forgiven_percent: 0.0,
             }),
         };
         let views = build_snapshots(&claude, Some(&codex), None, Some(limits), now);

@@ -155,7 +155,16 @@ impl WeeklyForecast {
     /// usual week has gone by yet -- converted to percent at this week's own
     /// rate. `None` (so the straight line stands) outside the window, before
     /// [`MIN_ELAPSED_SHARE`] of it, or with nothing yet to convert by.
-    pub fn outlook<Tz: TimeZone>(&self, used: f64, now_ms: i64, tz: &Tz) -> Option<Outlook> {
+    ///
+    /// `forgiven` is what early resets in the window gave back: used, so
+    /// part of this week's percent per dollar, though no longer counted.
+    pub fn outlook<Tz: TimeZone>(
+        &self,
+        used: f64,
+        forgiven: f64,
+        now_ms: i64,
+        tz: &Tz,
+    ) -> Option<Outlook> {
         let start = self.resets_at_ms - WEEK_MS;
         let elapsed = (now_ms - start) as f64 / WEEK_MS as f64;
         if !(MIN_ELAPSED_SHARE..1.0).contains(&elapsed) || self.spent <= 0.0 {
@@ -169,7 +178,7 @@ impl WeeklyForecast {
         let seen = so_far / (so_far + rest);
         let busyness = (1.0 + seen * (self.spent / so_far - 1.0)).max(0.0);
         // Percent of the limit per dollar the usual week would spend.
-        let rate = used / self.spent * busyness;
+        let rate = (used + forgiven) / self.spent * busyness;
         let projected = used + rate * rest;
         Some(Outlook {
             projected,
@@ -317,7 +326,7 @@ mod tests {
             spent: 240.0,
             ..usual
         }
-        .outlook(48.0, SATURDAY_NOON, &Utc)
+        .outlook(48.0, 0.0, SATURDAY_NOON, &Utc)
         .unwrap();
         assert!((outlook.projected - 80.0).abs() < 1e-6, "{outlook:?}");
         assert_eq!(outlook.runs_out_at_ms, None);
@@ -331,13 +340,13 @@ mod tests {
             spent: 240.0,
             ..forecast(0.0)
         }
-        .outlook(30.0, SATURDAY_NOON, &Utc)
+        .outlook(30.0, 0.0, SATURDAY_NOON, &Utc)
         .unwrap();
         let busier = WeeklyForecast {
             spent: 480.0,
             ..forecast(0.0)
         }
-        .outlook(60.0, SATURDAY_NOON, &Utc)
+        .outlook(60.0, 0.0, SATURDAY_NOON, &Utc)
         .unwrap();
         assert!(
             (as_usual.projected - (30.0 + 0.125 * 160.0)).abs() < 1e-6,
@@ -357,7 +366,7 @@ mod tests {
             spent: 240.0,
             ..forecast(0.0)
         }
-        .outlook(90.0, SATURDAY_NOON, &Utc)
+        .outlook(90.0, 0.0, SATURDAY_NOON, &Utc)
         .unwrap();
         assert!(outlook.projected > 100.0);
         let monday_nine = RESET - 34 * HOUR_MS;
@@ -371,26 +380,44 @@ mod tests {
             spent: 240.0,
             ..forecast(0.0)
         }
-        .outlook(100.0, SATURDAY_NOON, &Utc)
+        .outlook(100.0, 0.0, SATURDAY_NOON, &Utc)
         .unwrap();
         assert_eq!(spent.runs_out_at_ms, Some(SATURDAY_NOON), "already out");
+    }
+
+    #[test]
+    fn an_early_reset_does_not_cheapen_the_rest_of_the_week() {
+        // 96% used for the usual $240, reset to 48%: still 0.4 points a dollar,
+        // so the $160 to come is 64 points, not the 32 that 48% over $240 says.
+        let reset = WeeklyForecast {
+            spent: 240.0,
+            ..forecast(0.0)
+        }
+        .outlook(48.0, 48.0, SATURDAY_NOON, &Utc)
+        .unwrap();
+        assert!((reset.projected - 112.0).abs() < 1e-6, "{reset:?}");
+        assert!(reset.runs_out_at_ms.is_some(), "it still runs out");
     }
 
     #[test]
     fn there_is_no_forecast_early_in_the_week_or_without_spend_to_convert() {
         let usual = forecast(50.0);
         assert_eq!(
-            usual.outlook(5.0, START + HOUR_MS, &Utc),
+            usual.outlook(5.0, 0.0, START + HOUR_MS, &Utc),
             None,
             "an hour in"
         );
-        assert_eq!(usual.outlook(5.0, RESET + 1, &Utc), None, "after the reset");
+        assert_eq!(
+            usual.outlook(5.0, 0.0, RESET + 1, &Utc),
+            None,
+            "after the reset"
+        );
         let nothing = WeeklyForecast {
             spent: 0.0,
             ..usual
         };
         assert_eq!(
-            nothing.outlook(5.0, RESET - 24 * HOUR_MS, &Utc),
+            nothing.outlook(5.0, 0.0, RESET - 24 * HOUR_MS, &Utc),
             None,
             "nothing spent here"
         );
