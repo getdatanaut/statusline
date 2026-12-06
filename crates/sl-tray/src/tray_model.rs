@@ -273,8 +273,20 @@ pub(crate) fn span_label(window: &LimitWindow, fallback: &str) -> String {
 }
 
 /// A Codex window's meter, as long as the reading says its window is.
-pub(crate) fn codex_window_model(window: &LimitWindow, fallback_ms: i64, now: i64) -> WindowModel {
-    window_model(window, window_length(window, fallback_ms), None, None, now)
+/// `forecast` is Codex's weekly forecast, which only its weekly window takes.
+pub(crate) fn codex_window_model(
+    window: &LimitWindow,
+    fallback_ms: i64,
+    forecast: Option<&WeeklyForecast>,
+    now: i64,
+) -> WindowModel {
+    window_model(
+        window,
+        window_length(window, fallback_ms),
+        forecast,
+        None,
+        now,
+    )
 }
 
 /// The tools the meters' page dots switch between, in order.
@@ -374,22 +386,37 @@ pub(crate) fn limit_models(
                 // own turns, so its newest reading is usually minutes or hours
                 // old and still the latest there is.
                 let first = slots.len();
-                let mut push =
-                    |window: &LimitWindow, name: &str, fallback_span: &str, fallback_ms: i64| {
-                        let name = if all { "Codex" } else { name };
-                        let model = codex_window_model(window, fallback_ms, now);
-                        slots.push(MeterSlot {
-                            name: name.into(),
-                            span: span_label(window, fallback_span),
-                            model,
-                            dimmed: false,
-                        });
-                    };
+                let mut push = |window: &LimitWindow,
+                                name: &str,
+                                fallback_span: &str,
+                                fallback_ms: i64,
+                                forecast: Option<&WeeklyForecast>| {
+                    let name = if all { "Codex" } else { name };
+                    let model = codex_window_model(window, fallback_ms, forecast, now);
+                    slots.push(MeterSlot {
+                        name: name.into(),
+                        span: span_label(window, fallback_span),
+                        model,
+                        dimmed: false,
+                    });
+                };
                 if let Some(window) = limits.five_hour {
-                    push(&window, "Session", "5h", predictions::SESSION_WINDOW_MS);
+                    push(
+                        &window,
+                        "Session",
+                        "5h",
+                        predictions::SESSION_WINDOW_MS,
+                        None,
+                    );
                 }
                 if let Some(window) = limits.seven_day {
-                    push(&window, "Weekly", "7d", predictions::WEEKLY_WINDOW_MS);
+                    push(
+                        &window,
+                        "Weekly",
+                        "7d",
+                        predictions::WEEKLY_WINDOW_MS,
+                        snapshot.codex_weekly_forecast.as_ref(),
+                    );
                 }
                 // Codex's spend in its current 5-hour block goes under its
                 // first meter: the 5-hour one when it reports one, else the
@@ -501,9 +528,13 @@ pub(crate) fn bar_meter(
             let five = limits
                 .five_hour
                 .map(|w| (w, window_length(&w, predictions::SESSION_WINDOW_MS), None));
-            let seven = limits
-                .seven_day
-                .map(|w| (w, window_length(&w, predictions::WEEKLY_WINDOW_MS), None));
+            let seven = limits.seven_day.map(|w| {
+                (
+                    w,
+                    window_length(&w, predictions::WEEKLY_WINDOW_MS),
+                    snapshot.codex_weekly_forecast.as_ref(),
+                )
+            });
             match window {
                 BarWindow::Auto => five.or(seven),
                 BarWindow::Session => five,

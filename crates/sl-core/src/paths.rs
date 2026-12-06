@@ -83,6 +83,12 @@ pub fn limits_path() -> PathBuf {
     cache_dir().join(LIMITS_FILE)
 }
 
+/// `<cache dir>/codex-limits.json`: what the tray has seen of Codex's weekly
+/// window, kept between its runs.
+pub fn codex_limits_path() -> PathBuf {
+    cache_dir().join("codex-limits.json")
+}
+
 /// Write `value` to `path` as JSON, atomically: a temp file beside it
 /// (`<path>.tmp.<pid>`), then a rename over the old one, so a reader on its
 /// own schedule never catches a half-written file. Creates the directory.

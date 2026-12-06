@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sl_core::types::LimitsCapture;
 
 use crate::snapshot::{LimitWindow, LimitsSnapshot};
@@ -105,6 +105,76 @@ pub fn read_capture(path: &Path) -> Option<LimitsCapture> {
 #[derive(Debug, Default)]
 pub struct CodexLimits {
     files: HashMap<PathBuf, Held>,
+    /// What has been seen of the weekly window: see [`WeekSeen`].
+    week: Option<WeekSeen>,
+    /// Where [`Self::week`] is kept between runs; `None` keeps it in memory.
+    state: Option<PathBuf>,
+    /// Whether [`Self::state`] has been read yet.
+    state_read: bool,
+}
+
+/// The weekly window's newest reading, and the early resets seen within it.
+///
+/// Codex says nothing about a reset but its percentage falling, so each
+/// refresh compares its newest reading with the last one: a fall within the
+/// same window is a reset, given back as Claude Code's are (see
+/// `statusline::limits`), so the forecast's rate per dollar is what the use
+/// cost. Readings carry their own time, so an older one never comes back to
+/// fall again. Kept in a file, so a reset seen in one run of the tray is still
+/// counted in the next; one the tray never saw the window's last reading
+/// before is not seen at all.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct WeekSeen {
+    resets_at_ms: i64,
+    last_at_ms: i64,
+    last_used: f64,
+    /// `(before, after)`.
+    drops: Vec<(f64, f64)>,
+}
+
+/// A fall smaller than this is not a reset.
+const MIN_DROP: f64 = 2.0;
+/// Two resets this close are the same window.
+const SAME_WINDOW_MS: i64 = 60_000;
+
+impl WeekSeen {
+    /// `self` with `window`, read at `at_ms`, seen: a new window starts
+    /// afresh. Whether anything changed.
+    fn see(seen: &mut Option<Self>, window: &LimitWindow, at_ms: i64) -> bool {
+        let Some(resets_at_ms) = window.resets_at_ms else {
+            return false;
+        };
+        let used = window.used_percent;
+        match seen {
+            Some(week) if (week.resets_at_ms - resets_at_ms).abs() <= SAME_WINDOW_MS => {
+                if at_ms <= week.last_at_ms {
+                    return false;
+                }
+                if week.last_used - used >= MIN_DROP {
+                    week.drops.push((week.last_used, used));
+                }
+                week.last_at_ms = at_ms;
+                week.last_used = used;
+                true
+            }
+            _ => {
+                *seen = Some(Self {
+                    resets_at_ms,
+                    last_at_ms: at_ms,
+                    last_used: used,
+                    drops: Vec::new(),
+                });
+                true
+            }
+        }
+    }
+
+    fn forgiven(&self) -> f64 {
+        self.drops
+            .iter()
+            .map(|(before, after)| before - after)
+            .sum()
+    }
 }
 
 /// A rollout's newest reading, the size and mtime it was read at, and where
@@ -140,8 +210,44 @@ const TAIL_BYTES: u64 = 256 * 1024;
 const SHORT_WINDOW_MINUTES: u32 = 24 * 60;
 
 impl CodexLimits {
-    /// The newest reading across `files`, folded for the meters.
+    /// Codex's limits, with what has been seen of its weekly window kept at
+    /// `state` between runs.
+    pub fn persisted(state: PathBuf) -> Self {
+        Self {
+            state: Some(state),
+            ..Self::default()
+        }
+    }
+
+    /// The newest reading across `files`, folded for the meters, its weekly
+    /// window with the early resets seen in it.
     pub fn load(&mut self, files: &[PathBuf]) -> Option<LimitsSnapshot> {
+        let mut folded = self.newest(files)?;
+        if let Some(weekly) = folded.seven_day.as_mut() {
+            if !self.state_read {
+                self.state_read = true;
+                self.week = self.state.as_deref().and_then(sl_core::paths::read_json);
+            }
+            if WeekSeen::see(&mut self.week, weekly, folded.captured_at_ms)
+                && let (Some(path), Some(week)) = (&self.state, &self.week)
+            {
+                sl_core::paths::write_json_atomic(path, week);
+            }
+            weekly.forgiven_percent = self
+                .week
+                .as_ref()
+                .filter(|week| {
+                    weekly
+                        .resets_at_ms
+                        .is_some_and(|at| (week.resets_at_ms - at).abs() <= SAME_WINDOW_MS)
+                })
+                .map_or(0.0, WeekSeen::forgiven);
+        }
+        Some(folded)
+    }
+
+    /// The newest reading across `files`, folded for the meters.
+    fn newest(&mut self, files: &[PathBuf]) -> Option<LimitsSnapshot> {
         let mut stated: Vec<(&PathBuf, u64, i64)> = files
             .iter()
             .filter_map(|path| stat(path).map(|(size, mtime)| (path, size, mtime)))
@@ -472,6 +578,54 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         path
+    }
+
+    #[test]
+    fn a_codex_reset_within_the_week_is_given_back_and_remembered() {
+        let guard = tempfile::tempdir().unwrap();
+        let dir = guard.path().to_path_buf();
+        let state = dir.join("codex-limits.json");
+        let forgiven = |limits: &mut CodexLimits, path: &PathBuf| {
+            limits
+                .load(std::slice::from_ref(path))
+                .unwrap()
+                .seven_day
+                .unwrap()
+                .forgiven_percent
+        };
+        let mut lines = vec![token_count("2026-11-09T20:00:00.000Z", 80.0, 10_080)];
+        let path = rollout(&dir, "a.jsonl", &lines);
+        let mut limits = CodexLimits::persisted(state.clone());
+        assert_eq!(forgiven(&mut limits, &path), 0.0);
+        // Reset to 50%, then used on from there.
+        lines.push(token_count("2026-11-09T21:00:00.000Z", 50.0, 10_080));
+        let path = rollout(&dir, "a.jsonl", &lines);
+        assert_eq!(forgiven(&mut limits, &path), 30.0);
+        lines.push(token_count("2026-11-09T22:00:00.000Z", 49.0, 10_080));
+        lines.push(token_count("2026-11-09T23:00:00.000Z", 55.0, 10_080));
+        let path = rollout(&dir, "a.jsonl", &lines);
+        assert_eq!(
+            forgiven(&mut limits, &path),
+            30.0,
+            "a point's wobble is no reset"
+        );
+        // The next run of the tray still knows.
+        assert_eq!(
+            forgiven(&mut CodexLimits::persisted(state.clone()), &path),
+            30.0
+        );
+        assert_eq!(
+            forgiven(&mut CodexLimits::default(), &path),
+            0.0,
+            "kept nowhere, it never saw it"
+        );
+        // A new week starts with nothing given back.
+        lines.push(
+            token_count("2026-11-10T00:00:00.000Z", 2.0, 10_080)
+                .replace("1794418728", "1795023528"),
+        );
+        let path = rollout(&dir, "a.jsonl", &lines);
+        assert_eq!(forgiven(&mut limits, &path), 0.0);
     }
 
     #[test]

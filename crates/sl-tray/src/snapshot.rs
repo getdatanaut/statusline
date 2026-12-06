@@ -315,6 +315,9 @@ pub struct Snapshot {
     /// until there is a usual week to forecast from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weekly_forecast: Option<crate::forecast::WeeklyForecast>,
+    /// The same for Codex's weekly meter, on the Codex and All snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_weekly_forecast: Option<crate::forecast::WeeklyForecast>,
     /// The last [`HISTORY_DAYS`] calendar days, oldest first, ending today.
     /// Days with no usage are present with zeroes: a chart's x axis is time,
     /// and a missing day would close the gap it should show.
@@ -489,6 +492,7 @@ fn assemble(folded: Folded, capture: Option<&LimitsCapture>, now_ms: i64) -> Sna
         rate_limits: fold_rate_limits(capture),
         codex_limits: None,
         weekly_forecast: None,
+        codex_weekly_forecast: None,
         history,
     }
 }

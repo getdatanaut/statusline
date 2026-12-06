@@ -136,8 +136,13 @@ forecast learns from your own usage store: what you usually spend in each hour
 of the week over the last six weeks, latest counting most, scaled by how busy
 this week has been and converted to percent at this week's own rate. Until
 there are two weeks to learn from, and for the other windows, it is a straight
-line from the use so far. `cargo run --release -p sl-usage --example
-forecast_backtest` replays past weeks to compare the two. The meters are bars or rings, whichever
+line from the use so far. Codex's weekly meter forecasts the same way, from
+Codex's own usage. An early reset of a window, which lowers its percentage but
+not the use behind it, is counted back into the rate: Claude Code's as the
+status line sees it, Codex's as the tray sees its newest reading fall (kept in
+`~/.cache/statusline/codex-limits.json`). `cargo run --release -p sl-usage
+--example forecast_backtest` replays past weeks to compare the forecast with
+the straight line. The meters are bars or rings, whichever
 **Meters** is set to in Settings (the gear in the footer opens a small Settings
 window). On the spend line, an **Auto caffeinate** switch (on by default, remembered across
 launches) keeps the Mac from idle-sleeping while any session is working; sessions in
