@@ -17,17 +17,17 @@
 //! The solid fill is what is used, the faint one where it is heading by the
 //! reset, the tick where an even pace would be now. A window heading for its
 //! limit before the reset also has a tick in its own colour where that
-//! happens, on the same clock as the pace tick, and the track after it struck
-//! through with stripes: the time left with nothing left to use. Rings draw
-//! the same things around a circle, the numbers beside it.
+//! happens, on the same clock as the pace tick: the gap between the two is the
+//! time left. Rings draw the same things around a circle, the numbers beside
+//! it.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSGraphicsContext,
-    NSLineCapStyle, NSTextField, NSView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCompositingOperation, NSControl, NSEvent,
+    NSGraphicsContext, NSLineCapStyle, NSTextField, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
@@ -216,11 +216,7 @@ fn draw_bar(view: &NSView, meter: Meter) {
             }
             fill_pill(PANEL_INSET, BAR_Y, width * share(meter.used), BAR_H, &color);
             if let Some(runs_out) = meter.runs_out {
-                draw_runs_out(
-                    PANEL_INSET + width * share(runs_out),
-                    PANEL_INSET + width,
-                    &color,
-                );
+                draw_runs_out(PANEL_INSET + width * share(runs_out), &color);
             }
         }
         if let Some(elapsed) = meter.elapsed {
@@ -237,36 +233,25 @@ fn draw_bar(view: &NSView, meter: Meter) {
     }
 }
 
-/// Where a bar runs out, at `x`: the track from there to `end` struck
-/// through in `color`, and a tick of it standing proud of the bar.
-fn draw_runs_out(x: f64, end: f64, color: &NSColor) {
-    /// Between one stripe and the next, along the bar.
-    const STRIPE_STEP: f64 = 4.0;
-    let width = end - x;
-    if width > 0.0 {
-        NSGraphicsContext::saveGraphicsState_class();
-        let radius = (BAR_H / 2.0).min(width / 2.0);
-        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-            NSRect::new(NSPoint::new(x, BAR_Y), NSSize::new(width, BAR_H)),
-            radius,
-            radius,
-        )
-        .addClip();
-        let stripes = NSBezierPath::bezierPath();
-        let mut at = x - BAR_H;
-        while at < end {
-            stripes.moveToPoint(NSPoint::new(at, BAR_Y + BAR_H));
-            stripes.lineToPoint(NSPoint::new(at + BAR_H, BAR_Y));
-            at += STRIPE_STEP;
-        }
-        stripes.setLineWidth(1.5);
-        color.colorWithAlphaComponent(0.8).setStroke();
-        stripes.stroke();
-        NSGraphicsContext::restoreGraphicsState_class();
+/// Where a bar runs out, at `x`: a tick in the meter's `color`, standing
+/// proud of the bar as the pace tick does, with a gap cut either side of it
+/// so it still shows where the fill, in the same colour, has passed it.
+fn draw_runs_out(x: f64, color: &NSColor) {
+    /// The gap either side.
+    const GAP: f64 = 1.0;
+    let left = (x - TICK_W / 2.0).round();
+    NSGraphicsContext::saveGraphicsState_class();
+    if let Some(context) = NSGraphicsContext::currentContext() {
+        context.setCompositingOperation(NSCompositingOperation::Clear);
     }
+    NSBezierPath::fillRect(NSRect::new(
+        NSPoint::new(left - GAP, BAR_Y),
+        NSSize::new(TICK_W + 2.0 * GAP, BAR_H),
+    ));
+    NSGraphicsContext::restoreGraphicsState_class();
     color.setFill();
     let tick = NSRect::new(
-        NSPoint::new((x - TICK_W / 2.0).round(), BAR_Y - TICK_OVERHANG),
+        NSPoint::new(left, BAR_Y - TICK_OVERHANG),
         NSSize::new(TICK_W, BAR_H + 2.0 * TICK_OVERHANG),
     );
     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(tick, 1.0, 1.0).fill();
@@ -337,10 +322,22 @@ fn draw_ring(meter: Meter) {
         }
         stroke_arc(center, radius, share(meter.used), &color);
         if let Some(runs_out) = meter.runs_out {
-            let reach = RING_WIDTH / 2.0 + 2.0;
-            let tick = NSBezierPath::bezierPath();
-            tick.moveToPoint(on_circle(center, radius - reach, share(runs_out)));
-            tick.lineToPoint(on_circle(center, radius + reach, share(runs_out)));
+            let across = |reach: f64| {
+                let path = NSBezierPath::bezierPath();
+                path.moveToPoint(on_circle(center, radius - reach, share(runs_out)));
+                path.lineToPoint(on_circle(center, radius + reach, share(runs_out)));
+                path
+            };
+            // A gap cut either side, so it shows on the arc it has passed.
+            NSGraphicsContext::saveGraphicsState_class();
+            if let Some(context) = NSGraphicsContext::currentContext() {
+                context.setCompositingOperation(NSCompositingOperation::Clear);
+            }
+            let gap = across(RING_WIDTH / 2.0);
+            gap.setLineWidth(TICK_W + 2.0);
+            gap.stroke();
+            NSGraphicsContext::restoreGraphicsState_class();
+            let tick = across(RING_WIDTH / 2.0 + 2.0);
             tick.setLineWidth(TICK_W);
             tick.setLineCapStyle(NSLineCapStyle::Round);
             color.setStroke();

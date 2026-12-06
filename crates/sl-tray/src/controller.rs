@@ -3274,15 +3274,16 @@ fn preview_limits(prefix: &str) -> bool {
         None,
         now,
     );
-    // All: Claude Code's two and Codex's weekly, as last seen an hour ago.
+    // All: Claude Code's two and Codex's weekly, as last seen an hour ago,
+    // used so fast its fill has passed where it runs out.
     let codex = MeterSlot {
         dimmed: true,
         ..preview_slot(
             "Codex",
             "7d",
-            9.0,
+            70.0,
             predictions::WEEKLY_WINDOW_MS,
-            0.12,
+            0.3,
             None,
             now,
         )
