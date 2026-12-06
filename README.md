@@ -131,7 +131,9 @@ rate-limit window, side by side: how much is used, a fainter fill to where it
 is heading by the reset (`16% → 82%`, once 5% of the window has passed), a
 tick where an even pace would be now, what that means (`~18% left at reset`,
 or when it is heading past the limit `runs out ~Mon 18:00`), when it resets,
-and for the 5-hour window what it has cost so far. The weekly window's
+and for the 5-hour window what it has cost so far. A window heading past its
+limit also gets a second tick, in its own colour, where it runs out on the same
+clock as the pace tick, with the bar striped from there to the reset. The weekly window's
 forecast learns from your own usage store: what you usually spend in each hour
 of the week over the last six weeks, latest counting most, scaled by how busy
 this week has been and converted to percent at this week's own rate. Until
