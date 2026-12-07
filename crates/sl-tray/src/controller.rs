@@ -3134,7 +3134,7 @@ fn bar_image(icon: BarIcon) -> Retained<NSImage> {
             "{description}; {}% of the limit used{}",
             meter.used,
             if meter.over_pace {
-                ", ahead of pace"
+                ", heading past the limit"
             } else {
                 ""
             }
@@ -3274,15 +3274,16 @@ fn preview_limits(prefix: &str) -> bool {
         None,
         now,
     );
-    // All: Claude Code's two and Codex's weekly, as last seen an hour ago.
+    // All: Claude Code's two and Codex's weekly, as last seen an hour ago,
+    // used so fast its fill has passed where it runs out.
     let codex = MeterSlot {
         dimmed: true,
         ..preview_slot(
             "Codex",
             "7d",
-            9.0,
+            70.0,
             predictions::WEEKLY_WINDOW_MS,
-            0.12,
+            0.3,
             None,
             now,
         )
@@ -3323,11 +3324,12 @@ fn preview_slot(
         used_percent,
         resets_at_ms: Some(now + sl_core::num::trunc_i64(window_ms as f64 * (1.0 - fraction))),
         window_minutes: None,
+        forgiven_percent: 0.0,
     };
     MeterSlot {
         name: name.into(),
         span: span.into(),
-        model: window_model(&window, window_ms, spend.map(str::to_owned), now),
+        model: window_model(&window, window_ms, None, spend.map(str::to_owned), now),
         dimmed: false,
     }
 }

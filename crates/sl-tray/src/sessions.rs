@@ -1233,29 +1233,16 @@ pub enum Icon {
     Stack,
 }
 
-/// The colour of a usage window's bar and pace line: red while it is ahead of
-/// an even burn (heading past the limit before the reset) or nearly spent,
-/// green otherwise.
-pub fn window_tone(used_percent: f64, pace: Option<f64>) -> Tone {
+/// The colour of a usage window's bar and outlook line: red when nearly
+/// spent, orange while heading past the limit before the reset, green
+/// otherwise.
+pub fn window_tone(used_percent: f64, heading_over: bool) -> Tone {
     if used_percent >= 85.0 {
         Tone::Red
-    } else if pace.is_some_and(|pace| pace.round() > 0.0) {
+    } else if heading_over {
         Tone::Orange
     } else {
         Tone::Green
-    }
-}
-
-/// `15% behind pace`, `28% ahead of pace` or `On pace`, in percentage points
-/// of the window. Rounded the same way it is shown, so `0.4` ahead is on pace.
-pub fn pace_text(pace: f64) -> String {
-    let points = pace.round();
-    if points > 0.0 {
-        format!("{points:.0}% ahead of pace")
-    } else if points < 0.0 {
-        format!("{:.0}% behind pace", -points)
-    } else {
-        "On pace".to_owned()
     }
 }
 
@@ -2147,33 +2134,18 @@ mod tests {
     }
 
     #[test]
-    fn pace_reads_in_rounded_points_and_colours_the_window() {
-        assert_eq!(pace_text(-15.2), "15% behind pace");
-        assert_eq!(pace_text(27.6), "28% ahead of pace");
-        assert_eq!(pace_text(0.4), "On pace");
-        assert_eq!(pace_text(-0.4), "On pace");
-        assert_eq!(window_tone(18.0, Some(-15.0)), Tone::Green);
+    fn the_window_is_coloured_by_where_it_is_heading() {
+        assert_eq!(window_tone(18.0, false), Tone::Green);
         assert_eq!(
-            window_tone(42.0, Some(28.0)),
+            window_tone(42.0, true),
             Tone::Orange,
-            "ahead of pace is the warning"
+            "heading past the limit is the warning"
         );
         assert_eq!(
-            window_tone(90.0, Some(-5.0)),
+            window_tone(90.0, false),
             Tone::Red,
-            "nearly out is past the warning"
+            "nearly spent is red wherever it is heading"
         );
-        assert_eq!(
-            window_tone(42.0, Some(0.4)),
-            Tone::Green,
-            "on pace is not ahead"
-        );
-        assert_eq!(
-            window_tone(90.0, Some(-5.0)),
-            Tone::Red,
-            "nearly spent is red whatever the pace"
-        );
-        assert_eq!(window_tone(42.0, None), Tone::Green);
     }
 
     #[test]

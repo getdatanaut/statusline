@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 
+use crate::forecast::{Outlook, WeeklyForecast};
 use crate::menu_rows::{HeaderContent, RowContent};
 use crate::meters::{MeterSlot, WindowModel};
 use crate::predictions;
@@ -150,9 +151,13 @@ pub(crate) fn footer_text(snapshot: &Snapshot, now: i64) -> String {
 /// A window's meter. Once its reset has passed, the reading is about a window
 /// that is over and nothing has been seen of the next one: shown as unknown,
 /// not as the old percentage and not as 0%.
+///
+/// `forecast` is the window's own forecast (Claude Code's weekly one): where
+/// it has something to say it does, and the straight line otherwise.
 pub(crate) fn window_model(
     window: &LimitWindow,
     window_ms: i64,
+    forecast: Option<&WeeklyForecast>,
     spend: Option<String>,
     now: i64,
 ) -> WindowModel {
@@ -161,7 +166,8 @@ pub(crate) fn window_model(
             used: 0.0,
             projected: None,
             elapsed: None,
-            pace: None,
+            runs_out: None,
+            outlook: None,
             tone: Tone::Dim,
             resets: Some("reset — no reading since".to_owned()),
             spend,
@@ -170,20 +176,101 @@ pub(crate) fn window_model(
     }
     let used = window.used_percent;
     let resets_at = window.resets_at_ms;
-    let pace = resets_at.and_then(|at| predictions::window_pace(used, window_ms, at, now));
+    let outlook = window_outlook(window, window_ms, forecast, now);
     WindowModel {
         used,
-        projected: resets_at
-            .and_then(|at| predictions::window_projection(used, window_ms, at, now)),
+        projected: outlook.map(|outlook| outlook.projected),
         elapsed: resets_at
             .and_then(|at| predictions::window_elapsed_percent(window_ms, at, now))
             .map(|elapsed| elapsed.min(100.0)),
-        pace,
-        tone: sessions::window_tone(used, pace),
+        runs_out: runs_out_share(used, outlook, window_ms, resets_at),
+        outlook: outlook_text(used, outlook, now),
+        tone: sessions::window_tone(used, outlook.is_some_and(|o| heads_over(o.projected))),
         resets: reset_text(resets_at, now),
         spend,
         expired: false,
     }
+}
+
+/// Where `window` is heading: by its forecast when that has something to say
+/// about this window, else by the straight line.
+pub(crate) fn window_outlook(
+    window: &LimitWindow,
+    window_ms: i64,
+    forecast: Option<&WeeklyForecast>,
+    now: i64,
+) -> Option<Outlook> {
+    let resets_at = window.resets_at_ms?;
+    let used = window.used_percent;
+    forecast
+        .filter(|forecast| (forecast.resets_at_ms - resets_at).abs() <= 60_000)
+        .and_then(|forecast| forecast.outlook(used, window.forgiven_percent, now, &chrono::Local))
+        .or_else(|| {
+            Some(Outlook {
+                projected: predictions::window_projection(
+                    used,
+                    window.forgiven_percent,
+                    window_ms,
+                    resets_at,
+                    now,
+                )?,
+                runs_out_at_ms: predictions::window_runs_out_at(
+                    used,
+                    window.forgiven_percent,
+                    window_ms,
+                    resets_at,
+                    now,
+                ),
+            })
+        })
+}
+
+/// How far through the window it runs out, on the meter's clock: only while
+/// the limit is still ahead and comes before the reset.
+fn runs_out_share(
+    used: f64,
+    outlook: Option<Outlook>,
+    window_ms: i64,
+    resets_at: Option<i64>,
+) -> Option<f64> {
+    if used.round() >= 100.0 {
+        return None;
+    }
+    let resets_at = resets_at?;
+    let at = outlook?.runs_out_at_ms.filter(|at| *at < resets_at)?;
+    predictions::window_elapsed_percent(window_ms, resets_at, at).filter(|share| *share < 100.0)
+}
+
+/// Whether a projection ends past the limit, as it is shown: rounded.
+fn heads_over(projected: f64) -> bool {
+    projected.round() > 100.0
+}
+
+/// What the meter says about where its window is heading: `runs out in ~3h
+/// 20m`, or for a moment more than a day out `runs out ~Mon 18:00`;
+/// `~25% left at reset`; `limit reached`. `None` while there is no outlook.
+pub(crate) fn outlook_text(used: f64, outlook: Option<Outlook>, now: i64) -> Option<String> {
+    if used.round() >= 100.0 {
+        return Some("limit reached".to_owned());
+    }
+    let outlook = outlook?;
+    if heads_over(outlook.projected) {
+        return Some(match outlook.runs_out_at_ms.filter(|at| *at > now) {
+            Some(at) if at - now >= DAY_MS => {
+                let local =
+                    chrono::DateTime::from_timestamp_millis(at)?.with_timezone(&chrono::Local);
+                format!("runs out ~{}", local.format("%a %H:%M"))
+            }
+            Some(at) => format!("runs out in ~{}", sl_core::format::fmt_elapsed(at - now)),
+            None => "heading past the limit".to_owned(),
+        });
+    }
+    let left = 100.0 - outlook.projected.round();
+    Some(if left <= 0.0 {
+        "on track to use it all".to_owned()
+    } else {
+        format!("~{left:.0}% left at reset")
+    })
 }
 
 /// A window's length: its own when the capture says, else `fallback`.
@@ -204,8 +291,20 @@ pub(crate) fn span_label(window: &LimitWindow, fallback: &str) -> String {
 }
 
 /// A Codex window's meter, as long as the reading says its window is.
-pub(crate) fn codex_window_model(window: &LimitWindow, fallback_ms: i64, now: i64) -> WindowModel {
-    window_model(window, window_length(window, fallback_ms), None, now)
+/// `forecast` is Codex's weekly forecast, which only its weekly window takes.
+pub(crate) fn codex_window_model(
+    window: &LimitWindow,
+    fallback_ms: i64,
+    forecast: Option<&WeeklyForecast>,
+    now: i64,
+) -> WindowModel {
+    window_model(
+        window,
+        window_length(window, fallback_ms),
+        forecast,
+        None,
+        now,
+    )
 }
 
 /// The tools the meters' page dots switch between, in order.
@@ -252,7 +351,13 @@ pub(crate) fn limit_models(
                     slots.push(MeterSlot {
                         name: "Session".into(),
                         span: "5h".into(),
-                        model: window_model(&window, predictions::SESSION_WINDOW_MS, spend, now),
+                        model: window_model(
+                            &window,
+                            predictions::SESSION_WINDOW_MS,
+                            None,
+                            spend,
+                            now,
+                        ),
                         dimmed: stale,
                     });
                 }
@@ -267,7 +372,13 @@ pub(crate) fn limit_models(
                     slots.push(MeterSlot {
                         name: "Weekly".into(),
                         span: "7d".into(),
-                        model: window_model(&window, predictions::WEEKLY_WINDOW_MS, spend, now),
+                        model: window_model(
+                            &window,
+                            predictions::WEEKLY_WINDOW_MS,
+                            snapshot.weekly_forecast.as_ref(),
+                            spend,
+                            now,
+                        ),
                         dimmed: stale,
                     });
                 }
@@ -293,22 +404,37 @@ pub(crate) fn limit_models(
                 // own turns, so its newest reading is usually minutes or hours
                 // old and still the latest there is.
                 let first = slots.len();
-                let mut push =
-                    |window: &LimitWindow, name: &str, fallback_span: &str, fallback_ms: i64| {
-                        let name = if all { "Codex" } else { name };
-                        let model = codex_window_model(window, fallback_ms, now);
-                        slots.push(MeterSlot {
-                            name: name.into(),
-                            span: span_label(window, fallback_span),
-                            model,
-                            dimmed: false,
-                        });
-                    };
+                let mut push = |window: &LimitWindow,
+                                name: &str,
+                                fallback_span: &str,
+                                fallback_ms: i64,
+                                forecast: Option<&WeeklyForecast>| {
+                    let name = if all { "Codex" } else { name };
+                    let model = codex_window_model(window, fallback_ms, forecast, now);
+                    slots.push(MeterSlot {
+                        name: name.into(),
+                        span: span_label(window, fallback_span),
+                        model,
+                        dimmed: false,
+                    });
+                };
                 if let Some(window) = limits.five_hour {
-                    push(&window, "Session", "5h", predictions::SESSION_WINDOW_MS);
+                    push(
+                        &window,
+                        "Session",
+                        "5h",
+                        predictions::SESSION_WINDOW_MS,
+                        None,
+                    );
                 }
                 if let Some(window) = limits.seven_day {
-                    push(&window, "Weekly", "7d", predictions::WEEKLY_WINDOW_MS);
+                    push(
+                        &window,
+                        "Weekly",
+                        "7d",
+                        predictions::WEEKLY_WINDOW_MS,
+                        snapshot.codex_weekly_forecast.as_ref(),
+                    );
                 }
                 // Codex's spend in its current 5-hour block goes under its
                 // first meter: the 5-hour one when it reports one, else the
@@ -375,7 +501,7 @@ pub(crate) fn spend_line(block: Option<&CurrentBlock>, now: i64) -> Option<Strin
 pub(crate) struct BarMeter {
     /// Percent of the window used, 0-100.
     pub used: u8,
-    /// Whether the window is on pace to end past 100%.
+    /// Whether the window is heading past 100% by its reset.
     pub over_pace: bool,
     /// The colour the panel's bar for this window has: the same tone.
     pub tone: Tone,
@@ -396,13 +522,16 @@ pub(crate) fn bar_meter(
 ) -> Option<BarMeter> {
     // `Auto`: a plan with no session limit sends only the weekly window, so
     // then that. The others show their window or nothing.
-    let session = |w: Option<LimitWindow>, length: i64| w.map(|w| (w, length));
+    let forecast = snapshot.weekly_forecast.as_ref();
+    let session = |w: Option<LimitWindow>, length: i64| w.map(|w| (w, length, None));
     let claude = provider
         .shows(Source::Claude)
         .then(|| {
             let limits = snapshot.rate_limits?;
             let five = session(limits.five_hour, predictions::SESSION_WINDOW_MS);
-            let seven = session(limits.seven_day, predictions::WEEKLY_WINDOW_MS);
+            let seven = limits
+                .seven_day
+                .map(|w| (w, predictions::WEEKLY_WINDOW_MS, forecast));
             match window {
                 BarWindow::Auto => five.or(seven),
                 BarWindow::Session => five,
@@ -416,10 +545,14 @@ pub(crate) fn bar_meter(
             let limits = snapshot.codex_limits?;
             let five = limits
                 .five_hour
-                .map(|w| (w, window_length(&w, predictions::SESSION_WINDOW_MS)));
-            let seven = limits
-                .seven_day
-                .map(|w| (w, window_length(&w, predictions::WEEKLY_WINDOW_MS)));
+                .map(|w| (w, window_length(&w, predictions::SESSION_WINDOW_MS), None));
+            let seven = limits.seven_day.map(|w| {
+                (
+                    w,
+                    window_length(&w, predictions::WEEKLY_WINDOW_MS),
+                    snapshot.codex_weekly_forecast.as_ref(),
+                )
+            });
             match window {
                 BarWindow::Auto => five.or(seven),
                 BarWindow::Session => five,
@@ -430,14 +563,19 @@ pub(crate) fn bar_meter(
     [claude, codex]
         .into_iter()
         .flatten()
-        .map(|(window, length)| window_meter(window, length, now))
+        .map(|(window, length, forecast)| window_meter(window, length, forecast, now))
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(meter, _)| meter)
 }
 
 /// One window as the glyph shows it, with its projected end for choosing
 /// between windows.
-pub(crate) fn window_meter(window: LimitWindow, length_ms: i64, now: i64) -> (BarMeter, f64) {
+pub(crate) fn window_meter(
+    window: LimitWindow,
+    length_ms: i64,
+    forecast: Option<&WeeklyForecast>,
+    now: i64,
+) -> (BarMeter, f64) {
     if window.resets_at_ms.is_some_and(|at| at <= now) {
         // The window it describes is over; nothing of the next one is used
         // until a capture says so.
@@ -450,19 +588,14 @@ pub(crate) fn window_meter(window: LimitWindow, length_ms: i64, now: i64) -> (Ba
             0.0,
         );
     }
-    let projected = window
-        .resets_at_ms
-        .and_then(|at| predictions::window_projection(window.used_percent, length_ms, at, now))
-        .unwrap_or(window.used_percent);
-    let pace = window
-        .resets_at_ms
-        .and_then(|at| predictions::window_pace(window.used_percent, length_ms, at, now));
+    let projected = window_outlook(&window, length_ms, forecast, now)
+        .map_or(window.used_percent, |outlook| outlook.projected);
     let used = sl_core::num::trunc_u8(window.used_percent.clamp(0.0, 100.0).round());
     (
         BarMeter {
             used,
-            over_pace: projected.round() > 100.0,
-            tone: sessions::window_tone(window.used_percent, pace),
+            over_pace: heads_over(projected),
+            tone: sessions::window_tone(window.used_percent, heads_over(projected)),
         },
         projected,
     )
@@ -624,10 +757,11 @@ mod tests {
                     used_percent: used,
                     resets_at_ms: Some(now + resets_in),
                     window_minutes: None,
+                    forgiven_percent: 0.0,
                 };
                 assert_eq!(
-                    window_meter(window, length, now).0.tone,
-                    window_model(&window, length, None, now).tone,
+                    window_meter(window, length, None, now).0.tone,
+                    window_model(&window, length, None, None, now).tone,
                     "{used}% used, resets in {resets_in} ms"
                 );
             }
@@ -647,6 +781,7 @@ mod tests {
             used_percent,
             resets_at_ms: Some(NOW + sl_core::num::trunc_i64(window_ms as f64 * (1.0 - fraction))),
             window_minutes: None,
+            forgiven_percent: 0.0,
         }
     }
 
@@ -743,6 +878,7 @@ mod tests {
             used_percent: 120.0,
             resets_at_ms: None,
             window_minutes: None,
+            forgiven_percent: 0.0,
         }))));
         assert_eq!(
             meter,
@@ -948,15 +1084,15 @@ mod tests {
     fn a_claude_window_past_its_reset_is_unknown_and_the_glyph_does_not_fill() {
         let mut past = window(95.0, SESSION_WINDOW_MS, 0.5);
         past.resets_at_ms = Some(NOW - 1);
-        let model = window_model(&past, SESSION_WINDOW_MS, Some("$1.00".into()), NOW);
+        let model = window_model(&past, SESSION_WINDOW_MS, None, Some("$1.00".into()), NOW);
         assert!(model.expired, "not the old window's 95%");
-        assert_eq!((model.projected, model.pace), (None, None));
+        assert_eq!((model.projected, model.outlook), (None, None));
         assert_eq!(
             model.spend.as_deref(),
             Some("$1.00"),
             "the spend still stands"
         );
-        assert_eq!(window_meter(past, SESSION_WINDOW_MS, NOW).0.used, 0);
+        assert_eq!(window_meter(past, SESSION_WINDOW_MS, None, NOW).0.used, 0);
     }
 
     #[test]
@@ -964,14 +1100,12 @@ mod tests {
         let model = window_model(
             &window(18.0, SESSION_WINDOW_MS, 0.33),
             SESSION_WINDOW_MS,
+            None,
             Some("$1.00 so far".into()),
             NOW,
         );
         assert!((model.elapsed.unwrap() - 33.0).abs() < 0.01);
-        assert!(
-            (model.pace.unwrap() + 15.0).abs() < 0.01,
-            "15 points behind"
-        );
+        assert_eq!(model.outlook.as_deref(), Some("~45% left at reset"));
         assert_eq!(model.tone, Tone::Green);
         assert!((model.projected.unwrap() - 54.5).abs() < 0.1);
         assert_eq!(model.resets.as_deref(), Some("resets in 3h 20m"));
@@ -979,14 +1113,21 @@ mod tests {
     }
 
     #[test]
-    fn a_weekly_meter_ahead_of_pace_is_the_warning_and_projects_past_the_limit() {
+    fn a_weekly_meter_heading_past_the_limit_is_the_warning_and_says_when_it_runs_out() {
         let model = window_model(
             &window(42.0, WEEKLY_WINDOW_MS, 0.14),
             WEEKLY_WINDOW_MS,
             None,
+            None,
             NOW,
         );
-        assert!((model.pace.unwrap() - 28.0).abs() < 0.01, "28 points ahead");
+        // 3 points per percent of the week: the last 58 go in 19.3% more of it,
+        // a day and a third.
+        let outlook = model.outlook.clone().unwrap();
+        assert!(
+            outlook.starts_with("runs out ~"),
+            "a moment days away: {outlook}"
+        );
         assert_eq!(model.tone, Tone::Orange);
         assert!(model.projected.unwrap() > 100.0);
         let resets = model.resets.expect("six days out");
@@ -1003,16 +1144,147 @@ mod tests {
                 used_percent: 7.0,
                 resets_at_ms: None,
                 window_minutes: None,
+                forgiven_percent: 0.0,
             },
             SESSION_WINDOW_MS,
+            None,
             None,
             NOW,
         );
         assert_eq!(
-            (model.projected, model.elapsed, model.pace, model.resets),
+            (model.projected, model.elapsed, model.outlook, model.resets),
             (None, None, None, None)
         );
         assert_eq!(model.tone, Tone::Green);
+    }
+
+    #[test]
+    fn a_weekly_meter_forecasts_from_its_usual_week() {
+        // An even usual week, and this one twice as busy for its 42%: the rest
+        // of it is expected 1.14× as busy, at half the percent per dollar the
+        // straight line assumes. Hours, then, as the forecast counts them.
+        let weekly = window(42.0, WEEKLY_WINDOW_MS, 0.14);
+        let (seen, rest) = (0.14 * 168.0, 0.86 * 168.0);
+        let forecast = WeeklyForecast {
+            usual: vec![1.0; crate::forecast::HOURS_IN_WEEK],
+            spent: 2.0 * seen,
+            resets_at_ms: weekly.resets_at_ms.unwrap(),
+        };
+        let expected = 42.0 + 42.0 / (2.0 * seen) * (1.0 + 0.14) * rest;
+        let model = window_model(&weekly, WEEKLY_WINDOW_MS, Some(&forecast), None, NOW);
+        assert!(
+            (model.projected.unwrap() - expected).abs() < 0.5,
+            "{:?} vs {expected}",
+            model.projected
+        );
+        let (meter, projected) = window_meter(weekly, WEEKLY_WINDOW_MS, Some(&forecast), NOW);
+        assert!(
+            (projected - expected).abs() < 0.5 && meter.over_pace,
+            "the glyph agrees"
+        );
+
+        // A forecast for another window is not this one's.
+        let other = WeeklyForecast {
+            resets_at_ms: forecast.resets_at_ms + WEEKLY_WINDOW_MS,
+            ..forecast
+        };
+        let model = window_model(&weekly, WEEKLY_WINDOW_MS, Some(&other), None, NOW);
+        assert!(
+            (model.projected.unwrap() - 300.0).abs() < 0.5,
+            "the straight line"
+        );
+    }
+
+    #[test]
+    fn the_meter_marks_where_a_window_runs_out_before_its_reset() {
+        // 60% used 40% of the way in: 1.5 points per percent of the window,
+        // so the last 40 points go in another 26.7% of it.
+        let model = window_model(
+            &window(60.0, WEEKLY_WINDOW_MS, 0.4),
+            WEEKLY_WINDOW_MS,
+            None,
+            None,
+            NOW,
+        );
+        let runs_out = model.runs_out.expect("heading over");
+        assert!((runs_out - (40.0 + 40.0 / 1.5)).abs() < 0.1, "{runs_out}");
+        assert!(runs_out > model.elapsed.unwrap(), "ahead of the clock");
+
+        // Lasting to the reset: no mark.
+        let model = window_model(
+            &window(30.0, WEEKLY_WINDOW_MS, 0.4),
+            WEEKLY_WINDOW_MS,
+            None,
+            None,
+            NOW,
+        );
+        assert_eq!(model.runs_out, None);
+        // Already at the limit: the outlook says so, and there is nothing ahead to mark.
+        let model = window_model(
+            &window(100.0, WEEKLY_WINDOW_MS, 0.4),
+            WEEKLY_WINDOW_MS,
+            None,
+            None,
+            NOW,
+        );
+        assert_eq!(model.runs_out, None);
+    }
+
+    #[test]
+    fn an_early_reset_keeps_the_straight_line_at_what_the_use_cost() {
+        // 99% used 70% of the way in, then reset to 73%: the rest of the week
+        // still goes at 99/70 points per percent of it.
+        let mut weekly = window(73.0, WEEKLY_WINDOW_MS, 0.7);
+        weekly.forgiven_percent = 26.0;
+        let model = window_model(&weekly, WEEKLY_WINDOW_MS, None, None, NOW);
+        let expected = 73.0 + 99.0 / 70.0 * 30.0;
+        assert!(
+            (model.projected.unwrap() - expected).abs() < 0.01,
+            "{:?}",
+            model.projected
+        );
+        assert!(model.outlook.unwrap().starts_with("runs out"));
+    }
+
+    #[test]
+    fn the_outlook_says_where_the_window_is_heading() {
+        let outlook = |projected, runs_out_at_ms| {
+            Some(Outlook {
+                projected,
+                runs_out_at_ms,
+            })
+        };
+        assert_eq!(
+            outlook_text(40.0, outlook(74.6, None), NOW).as_deref(),
+            Some("~25% left at reset")
+        );
+        assert_eq!(
+            outlook_text(40.0, outlook(100.4, None), NOW).as_deref(),
+            Some("on track to use it all")
+        );
+        assert_eq!(
+            outlook_text(
+                80.0,
+                outlook(130.0, Some(NOW + 3 * 3_600_000 + 20 * 60_000)),
+                NOW
+            )
+            .as_deref(),
+            Some("runs out in ~3h 20m")
+        );
+        let later = outlook_text(50.0, outlook(130.0, Some(NOW + 2 * DAY_MS)), NOW).unwrap();
+        assert!(
+            later.starts_with("runs out ~") && !later.contains(" in "),
+            "a moment: {later}"
+        );
+        assert_eq!(
+            outlook_text(99.6, outlook(140.0, Some(NOW)), NOW).as_deref(),
+            Some("limit reached")
+        );
+        assert_eq!(
+            outlook_text(99.6, None, NOW).as_deref(),
+            Some("limit reached")
+        );
+        assert_eq!(outlook_text(40.0, None, NOW), None, "too early to say");
     }
 
     #[test]

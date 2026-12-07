@@ -41,6 +41,7 @@ mod diskio;
 mod effects;
 mod feedback;
 mod fixture;
+mod forecast;
 mod inspect;
 mod integrations;
 mod keychain;

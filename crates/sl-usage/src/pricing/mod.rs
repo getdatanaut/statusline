@@ -41,10 +41,13 @@
 //!   `model_prices_and_context_window.json`, fetched once and committed (not
 //!   fetched at build or run time):
 //!   - Source: `https://raw.githubusercontent.com/BerriAI/litellm/<sha>/model_prices_and_context_window.json`
-//!   - Pinned commit: `6a232c90e0865aa4c01f252986a4bfb1a4075795` (tip of
+//!   - Pinned commit: `061cdc75fa9dfcb52b0aa0cc304297193543886e` (tip of
 //!     `BerriAI/litellm`'s default branch at fetch time, resolved via
 //!     `git ls-remote https://github.com/BerriAI/litellm HEAD`)
-//!   - Fetch date: 2026-11-09
+//!   - Fetch date: 2026-12-06, for Codex's `gpt-6.2-astra`. The models.dev
+//!     snapshot was not refreshed with it: ccusage's at that date no longer
+//!     lists `claude-opus-5-5-fast`, which would price Opus 5.5's fast mode
+//!     at the standard rate.
 
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
@@ -1356,6 +1359,36 @@ mod tests {
         assert!(
             map.find("gpt-5.6-luna").is_some(),
             "and the fallback is priced"
+        );
+    }
+
+    #[test]
+    fn codex_gpt_6_2_astra_is_priced_with_its_long_context_band() {
+        let map = PricingMap::new();
+        let pricing = map
+            .find("gpt-6.2-astra")
+            .expect("listed since the 2026-12-06 refresh");
+        // $8 in and $40 out per million, under 272k of prompt.
+        let short = UsageTokens {
+            input: 100_000,
+            output: 10_000,
+            ..UsageTokens::default()
+        };
+        assert!(
+            (calculate_cost(pricing, &short) - 1.2).abs() < 1e-9,
+            "{}",
+            calculate_cost(pricing, &short)
+        );
+        // Over it, the long-context rates: $16 and $60.
+        let long = UsageTokens {
+            input: 300_000,
+            output: 10_000,
+            ..UsageTokens::default()
+        };
+        assert!(
+            (calculate_cost(pricing, &long) - 5.4).abs() < 1e-9,
+            "{}",
+            calculate_cost(pricing, &long)
         );
     }
 

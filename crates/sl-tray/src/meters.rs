@@ -10,21 +10,24 @@
 //! ```text
 //! Session 5h                7% → 33%   Weekly 7d               27% → 53%
 //! ██▒▒▒▒▒▒|▒▒░░░░░░░░░░░░░░░░░░░░░░░   ████████▒▒▒▒▒▒▒▒|░░░░░░░░░░░░░░░░░
-//! 14% behind pace   resets in 3h 56m   24% behind pace   resets Fri 05:00
+//! ~67% left at reset resets in 3h 56m  ~47% left at reset resets Fri 05:00
 //! $21.50 so far · $12.45/hr · $60.10 projected
 //! ```
 //!
 //! The solid fill is what is used, the faint one where it is heading by the
-//! reset, the tick where an even pace would be now. Rings draw the same three
-//! things around a circle, the numbers beside it.
+//! reset, the tick where an even pace would be now. A window heading for its
+//! limit before the reset also has a tick in its own colour where that
+//! happens, on the same clock as the pace tick: the gap between the two is the
+//! time left. Rings draw the same things around a circle, the numbers beside
+//! it.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSControl, NSEvent, NSLineCapStyle,
-    NSTextField, NSView,
+    NSAutoresizingMaskOptions, NSBezierPath, NSColor, NSCompositingOperation, NSControl, NSEvent,
+    NSGraphicsContext, NSLineCapStyle, NSTextField, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSMutableAttributedString, NSPoint, NSRect, NSSize, NSString,
@@ -32,7 +35,7 @@ use objc2_foundation::{
 use sl_macos::canvas::{Canvas, CanvasBehavior, ControlCanvas};
 
 use crate::controller::{fill_pill, meter_color, styled};
-use crate::sessions::{self, Tone};
+use crate::sessions::Tone;
 use crate::view_prefs::MeterStyle;
 
 /// Left inset, so the text lines up with the menu rows below.
@@ -41,7 +44,7 @@ pub(crate) const PANEL_RIGHT: f64 = 14.0;
 pub(crate) const PANEL_MIN_WIDTH: f64 = 300.0;
 /// Least space between a left-hand and a right-hand label on one line.
 pub(crate) const PANEL_GAP: f64 = 16.0;
-/// The pace, reset, spend and footer lines: a step below the menu font.
+/// The outlook, reset, spend and footer lines: a step below the menu font.
 pub(crate) const DETAIL_FONT_SIZE: f64 = 12.0;
 const PANEL_BOTTOM: f64 = 6.0;
 
@@ -62,7 +65,7 @@ const RING_DIAMETER: f64 = 56.0;
 const RING_WIDTH: f64 = 6.0;
 /// Between the ring and the text beside it.
 const RING_GAP: f64 = 12.0;
-/// The lines beside a ring: title, projection, pace, reset.
+/// The lines beside a ring: title, projection, outlook, reset.
 const RING_LINES_Y: [f64; 4] = [3.0, 22.0, 38.0, 54.0];
 const RING_PERCENT_SIZE: f64 = 14.0;
 const RINGS_SPEND_Y: f64 = 76.0;
@@ -78,8 +81,12 @@ pub(crate) struct WindowModel {
     pub projected: Option<f64>,
     /// How far through the window the clock is, capped at 100.
     pub elapsed: Option<f64>,
-    /// Usage minus elapsed, in percentage points: positive is ahead of pace.
-    pub pace: Option<f64>,
+    /// How far through the window, on the same clock as `elapsed`, it is
+    /// heading to run out: only when that is before the reset.
+    pub runs_out: Option<f64>,
+    /// Where it is heading, in words: `runs out ~Mon 18:00`, `~25% left at
+    /// reset` (see [`crate::tray_model::outlook_text`]).
+    pub outlook: Option<String>,
     pub tone: Tone,
     pub resets: Option<String>,
     pub spend: Option<String>,
@@ -106,6 +113,7 @@ pub(crate) struct Meter {
     used: f64,
     projected: Option<f64>,
     elapsed: Option<f64>,
+    runs_out: Option<f64>,
     /// The usage colour; `None` until the first paint.
     tone: Option<Tone>,
     style: MeterStyle,
@@ -161,6 +169,9 @@ impl MeterView {
         if let Some(elapsed) = meter.elapsed {
             write!(out, " clock {elapsed:.0}%").ok();
         }
+        if let Some(runs_out) = meter.runs_out {
+            write!(out, " runs out {runs_out:.0}%").ok();
+        }
         out
     }
 
@@ -204,6 +215,9 @@ fn draw_bar(view: &NSView, meter: Meter) {
                 );
             }
             fill_pill(PANEL_INSET, BAR_Y, width * share(meter.used), BAR_H, &color);
+            if let Some(runs_out) = meter.runs_out {
+                draw_runs_out(PANEL_INSET + width * share(runs_out), &color);
+            }
         }
         if let Some(elapsed) = meter.elapsed {
             let x = (PANEL_INSET + width * share(elapsed) - TICK_W / 2.0).round();
@@ -217,6 +231,30 @@ fn draw_bar(view: &NSView, meter: Meter) {
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(tick, 1.0, 1.0).fill();
         }
     }
+}
+
+/// Where a bar runs out, at `x`: a tick in the meter's `color`, standing
+/// proud of the bar as the pace tick does, with a gap cut either side of it
+/// so it still shows where the fill, in the same colour, has passed it.
+fn draw_runs_out(x: f64, color: &NSColor) {
+    /// The gap either side.
+    const GAP: f64 = 1.0;
+    let left = (x - TICK_W / 2.0).round();
+    NSGraphicsContext::saveGraphicsState_class();
+    if let Some(context) = NSGraphicsContext::currentContext() {
+        context.setCompositingOperation(NSCompositingOperation::Clear);
+    }
+    NSBezierPath::fillRect(NSRect::new(
+        NSPoint::new(left - GAP, BAR_Y),
+        NSSize::new(TICK_W + 2.0 * GAP, BAR_H),
+    ));
+    NSGraphicsContext::restoreGraphicsState_class();
+    color.setFill();
+    let tick = NSRect::new(
+        NSPoint::new(left, BAR_Y - TICK_OVERHANG),
+        NSSize::new(TICK_W, BAR_H + 2.0 * TICK_OVERHANG),
+    );
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(tick, 1.0, 1.0).fill();
 }
 
 /// A point on a circle, `fraction` of the way round clockwise from the top,
@@ -283,6 +321,28 @@ fn draw_ring(meter: Meter) {
             );
         }
         stroke_arc(center, radius, share(meter.used), &color);
+        if let Some(runs_out) = meter.runs_out {
+            let across = |reach: f64| {
+                let path = NSBezierPath::bezierPath();
+                path.moveToPoint(on_circle(center, radius - reach, share(runs_out)));
+                path.lineToPoint(on_circle(center, radius + reach, share(runs_out)));
+                path
+            };
+            // A gap cut either side, so it shows on the arc it has passed.
+            NSGraphicsContext::saveGraphicsState_class();
+            if let Some(context) = NSGraphicsContext::currentContext() {
+                context.setCompositingOperation(NSCompositingOperation::Clear);
+            }
+            let gap = across(RING_WIDTH / 2.0);
+            gap.setLineWidth(TICK_W + 2.0);
+            gap.stroke();
+            NSGraphicsContext::restoreGraphicsState_class();
+            let tick = across(RING_WIDTH / 2.0 + 2.0);
+            tick.setLineWidth(TICK_W);
+            tick.setLineCapStyle(NSLineCapStyle::Round);
+            color.setStroke();
+            tick.stroke();
+        }
     }
     if let Some(elapsed) = meter.elapsed {
         let reach = RING_WIDTH / 2.0 + 2.0;
@@ -423,7 +483,7 @@ impl WindowPanel {
             }
         }
         self.pace.setAttributedStringValue(&styled(
-            &model.pace.map(sessions::pace_text).unwrap_or_default(),
+            model.outlook.as_deref().unwrap_or_default(),
             &meter_color(model.tone),
             DETAIL_FONT_SIZE,
             regular,
@@ -447,6 +507,7 @@ impl WindowPanel {
                 used: model.used,
                 projected: model.projected,
                 elapsed: model.elapsed,
+                runs_out: model.runs_out,
                 tone: Some(model.tone),
                 style,
             }
@@ -712,12 +773,12 @@ struct SlotKey {
     dimmed: bool,
     tone: Tone,
     expired: bool,
-    /// The used, projected and pace texts.
+    /// The used, projected and outlook texts.
     texts: [String; 3],
     resets: Option<String>,
     spend: Option<String>,
-    /// Used, projected and elapsed, in tenths of a percent.
-    at: [Option<i64>; 3],
+    /// Used, projected, elapsed and where it runs out, in tenths of a percent.
+    at: [Option<i64>; 4],
 }
 
 impl SlotKey {
@@ -738,7 +799,7 @@ impl SlotKey {
             texts: [
                 shown(Some(model.used)),
                 shown(model.projected),
-                model.pace.map(sessions::pace_text).unwrap_or_default(),
+                model.outlook.clone().unwrap_or_default(),
             ],
             resets: model.resets.clone(),
             spend: model.spend.clone(),
@@ -746,6 +807,7 @@ impl SlotKey {
                 Some(tenths(model.used)),
                 model.projected.map(tenths),
                 model.elapsed.map(tenths),
+                model.runs_out.map(tenths),
             ],
         }
     }
@@ -902,7 +964,8 @@ mod tests {
             used,
             projected: Some(used * 2.0),
             elapsed: Some(elapsed),
-            pace: Some(used - elapsed),
+            runs_out: None,
+            outlook: Some(format!("~{:.0}% left at reset", 100.0 - used * 2.0)),
             tone: Tone::Green,
             resets: Some("resets in 3h".into()),
             spend: None,

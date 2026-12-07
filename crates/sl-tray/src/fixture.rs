@@ -220,6 +220,7 @@ fn claude_limits() -> LimitsSnapshot {
             used_percent,
             resets_at_ms: Some(NOW + resets_in_min * MIN),
             window_minutes: None,
+            forgiven_percent: 0.0,
         })
     };
     LimitsSnapshot {
@@ -237,6 +238,7 @@ fn codex_limits() -> LimitsSnapshot {
             used_percent: 9.0,
             resets_at_ms: Some(NOW + 5 * 24 * 60 * MIN),
             window_minutes: Some(10_080),
+            forgiven_percent: 0.0,
         }),
     }
 }

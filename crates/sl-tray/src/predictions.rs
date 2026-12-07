@@ -168,7 +168,10 @@ pub fn window_elapsed_percent(window_ms: i64, resets_at_ms: i64, now_ms: i64) ->
 }
 
 /// Where a window's utilization is heading if the rest of it looks like the
-/// part already spent: `used_percent / elapsed_percent * 100`.
+/// part already spent: `used_percent / elapsed_percent * 100`, or after an
+/// early reset gave `forgiven_percent` back, `used + (used + forgiven) /
+/// elapsed * (100 - elapsed)` -- the rate is what the use so far cost, not
+/// what is left of it.
 ///
 /// Uncapped on the way up -- a projection over 100% is the entire reason to
 /// show one. The *elapsed* percentage is capped at 100 though: past the reset
@@ -182,6 +185,7 @@ pub fn window_elapsed_percent(window_ms: i64, resets_at_ms: i64, now_ms: i64) ->
 /// new `/` to get wrong.
 pub fn window_projection(
     used_percent: f64,
+    forgiven_percent: f64,
     window_ms: i64,
     resets_at_ms: i64,
     now_ms: i64,
@@ -190,7 +194,10 @@ pub fn window_projection(
     if elapsed < MIN_PROJECTION_ELAPSED_PERCENT {
         return None;
     }
-    safe_div(used_percent * 100.0, elapsed)
+    // The rate is what was used over the time it took, including what an
+    // early reset gave back; the rest of the window goes at it.
+    let rate = safe_div(used_percent + forgiven_percent, elapsed)?;
+    Some(used_percent + rate * (100.0 - elapsed))
 }
 
 /// How far into a window, as a percentage of it, before
@@ -200,20 +207,34 @@ pub fn window_projection(
 /// otherwise project to 300%.
 pub const MIN_PROJECTION_ELAPSED_PERCENT: f64 = 5.0;
 
-/// How far usage is ahead of an even burn across the window, in percentage
-/// points: `used - elapsed`. Positive is ahead of pace (heading past the
-/// limit before the reset), negative is behind it (headroom left over).
-///
-/// Elapsed is capped at 100 for the same reason as [`window_projection`]: a
-/// closed window's pace is what it used against the whole of it.
-pub fn window_pace(
+/// When a window's straight line reaches 100%, when that is before its reset:
+/// `now + (100 - used) / (used / elapsed)`. `None` while
+/// [`window_projection`] has nothing to say or ends the window within it.
+/// The rate includes `forgiven_percent`, as there.
+pub fn window_runs_out_at(
     used_percent: f64,
+    forgiven_percent: f64,
     window_ms: i64,
     resets_at_ms: i64,
     now_ms: i64,
-) -> Option<f64> {
-    let elapsed = window_elapsed_percent(window_ms, resets_at_ms, now_ms)?.min(100.0);
-    Some(used_percent - elapsed)
+) -> Option<i64> {
+    let projected = window_projection(
+        used_percent,
+        forgiven_percent,
+        window_ms,
+        resets_at_ms,
+        now_ms,
+    )?;
+    if used_percent >= 100.0 {
+        return Some(now_ms);
+    }
+    if projected <= 100.0 {
+        return None;
+    }
+    let elapsed_ms = now_ms.saturating_sub(resets_at_ms.saturating_sub(window_ms)) as f64;
+    let per_ms = safe_div(used_percent + forgiven_percent, elapsed_ms)?;
+    let left_ms = safe_div(100.0 - used_percent, per_ms)?;
+    Some(now_ms + sl_core::num::trunc_i64(left_ms)).filter(|at| *at < resets_at_ms)
 }
 
 #[cfg(test)]
@@ -270,12 +291,18 @@ mod tests {
     fn window_projection_extrapolates_linearly() {
         // 10% used a tenth of the way in projects to the whole window.
         assert_eq!(
-            window_projection(10.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.1)),
+            window_projection(10.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.1)),
             Some(100.0)
         );
         // 7% used a ninth of the way in -> ~63%, the shape the menu bar shows.
-        let projected = window_projection(7.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(1.0 / 9.0))
-            .expect("projects");
+        let projected = window_projection(
+            7.0,
+            0.0,
+            SESSION_WINDOW_MS,
+            RESETS_AT,
+            at_elapsed(1.0 / 9.0),
+        )
+        .expect("projects");
         assert!(
             (projected - 63.0).abs() < 1.0,
             "expected roughly 63%, got {projected}"
@@ -287,7 +314,7 @@ mod tests {
         // Burning 40% in the first tenth of the window is heading well past
         // the limit, and the title has to say so rather than clamp to 100.
         assert_eq!(
-            window_projection(40.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.1)),
+            window_projection(40.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.1)),
             Some(400.0)
         );
     }
@@ -295,12 +322,12 @@ mod tests {
     #[test]
     fn window_projection_is_none_with_no_elapsed_time() {
         assert_eq!(
-            window_projection(10.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.0)),
+            window_projection(10.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.0)),
             None,
             "the divide-by-zero case"
         );
         assert_eq!(
-            window_projection(0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.0)),
+            window_projection(0.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.0)),
             None
         );
     }
@@ -311,23 +338,19 @@ mod tests {
         let minute = 60_000;
         let now = RESETS_AT - SESSION_WINDOW_MS + minute;
         assert_eq!(
-            window_projection(1.0, SESSION_WINDOW_MS, RESETS_AT, now),
+            window_projection(1.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, now),
             None,
             "not 1% → 300%"
         );
         assert_eq!(
-            window_projection(1.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.049)),
+            window_projection(1.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.049)),
             None,
             "just short of the floor"
         );
         assert_eq!(
-            window_projection(1.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.05)),
+            window_projection(1.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.05)),
             Some(20.0),
             "from the floor on"
-        );
-        assert!(
-            window_pace(1.0, SESSION_WINDOW_MS, RESETS_AT, now).is_some(),
-            "pace needs no floor: it divides by nothing"
         );
     }
 
@@ -339,6 +362,7 @@ mod tests {
         assert_eq!(
             window_projection(
                 43.0,
+                0.0,
                 SESSION_WINDOW_MS,
                 RESETS_AT,
                 RESETS_AT + SESSION_WINDOW_MS / 2
@@ -346,7 +370,7 @@ mod tests {
             Some(43.0)
         );
         assert_eq!(
-            window_projection(43.0, SESSION_WINDOW_MS, RESETS_AT, RESETS_AT),
+            window_projection(43.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, RESETS_AT),
             Some(43.0),
             "the boundary instant is already full"
         );
@@ -355,7 +379,7 @@ mod tests {
     #[test]
     fn zero_usage_projects_to_zero_rather_than_nothing() {
         assert_eq!(
-            window_projection(0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.5)),
+            window_projection(0.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.5)),
             Some(0.0)
         );
     }
@@ -378,24 +402,26 @@ mod tests {
     }
 
     #[test]
-    fn pace_is_used_minus_elapsed() {
-        // 18% used 33% of the way in: 15 points behind.
-        let behind =
-            window_pace(18.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.33)).expect("paced");
-        assert!((behind + 15.0).abs() < 1e-6, "got {behind}");
-        // 42% used 14% of the way in: 28 points ahead.
-        let ahead =
-            window_pace(42.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.14)).expect("paced");
-        assert!((ahead - 28.0).abs() < 1e-6, "got {ahead}");
+    fn the_straight_line_runs_out_where_it_crosses_the_limit() {
+        // 60% used 40% of the way in: 1.5 points per percent of the window, so
+        // the last 40 points take 26.7% more of it.
+        let at = window_runs_out_at(60.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.4))
+            .expect("heading past the limit");
+        assert!((at - at_elapsed(0.4 + 40.0 / 150.0)).abs() < 1_000, "{at}");
         assert_eq!(
-            window_pace(10.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.0)),
+            window_runs_out_at(30.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.4)),
             None,
-            "no time elapsed, no pace"
+            "ends within the limit"
         );
-        // A closed window is judged against the whole of it.
         assert_eq!(
-            window_pace(43.0, SESSION_WINDOW_MS, RESETS_AT, RESETS_AT + 60_000),
-            Some(-57.0)
+            window_runs_out_at(100.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.4)),
+            Some(at_elapsed(0.4)),
+            "already out"
+        );
+        assert_eq!(
+            window_runs_out_at(60.0, 0.0, SESSION_WINDOW_MS, RESETS_AT, at_elapsed(0.01)),
+            None,
+            "too early to say"
         );
     }
 
