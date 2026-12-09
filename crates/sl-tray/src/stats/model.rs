@@ -5,11 +5,32 @@
 use chrono::NaiveDate;
 
 use crate::predictions;
-use crate::snapshot::{DayUsage, ModelTier, Snapshot};
+use crate::snapshot::{
+    DayUsage, LatestSession, LimitWeek, ModelTier, Range, SessionStats, Snapshot,
+};
 
-/// The ranges the toolbar offers, in days.
-pub const RANGES: [u32; 3] = [7, 30, 90];
-pub const DEFAULT_RANGE: u32 = 30;
+/// The ranges the toolbar offers.
+pub const RANGES: [Range; 5] = [
+    Range::Days(3),
+    Range::Days(7),
+    Range::Days(30),
+    Range::Days(90),
+    Range::LimitWeek,
+];
+pub const DEFAULT_RANGE: Range = Range::Days(30);
+/// What "Limit week" shows where there is none: under All, or before any
+/// weekly limit has been seen.
+const LIMIT_WEEK_FALLBACK: Range = Range::Days(7);
+
+const DAY_MS: i64 = 86_400_000;
+
+/// A range's name on the toolbar.
+pub fn range_label(range: Range) -> String {
+    match range {
+        Range::Days(days) => format!("{days} Days"),
+        Range::LimitWeek => "Limit Week".to_owned(),
+    }
+}
 
 /// How many models get a colour of their own; the rest share "Other".
 pub const NAMED_SERIES: usize = 4;
@@ -73,11 +94,24 @@ pub struct Bar {
     pub series: Option<Series>,
 }
 
+/// Where a weekly limit reset, on the chart: `column` is the day, `fraction`
+/// how far through it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResetMark {
+    pub column: usize,
+    pub fraction: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionRow {
     pub project: String,
     pub session: String,
+    /// Within the range.
     pub cost: String,
+    /// Of the range's whole cost: `42%`.
+    pub share: String,
+    /// Over all time, where that is more than `cost`; empty where it is not.
+    pub lifetime: String,
     pub tokens: String,
     pub messages: String,
     pub last_active: String,
@@ -98,7 +132,15 @@ pub struct ModelRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatsModel {
     pub tiles: Vec<Tile>,
-    pub days: u32,
+    /// The range shown: the one asked for, or [`LIMIT_WEEK_FALLBACK`] for a
+    /// limit week there is none of.
+    pub range: Range,
+    /// Whether there is a limit week to show.
+    pub has_limit_week: bool,
+    /// The weekly limit's resets within the chart.
+    pub resets: Vec<ResetMark>,
+    /// The range in words, for headings: `last 7 days`, `since Tue 14:00`.
+    pub range_note: String,
     /// `$3,448.05 over 30 days · $114.93 a day`.
     pub range_summary: String,
     pub legend: Vec<LegendEntry>,
@@ -115,12 +157,62 @@ pub struct StatsModel {
 }
 
 impl StatsModel {
-    pub fn build(snapshot: &Snapshot, days: u32, tab: Tab, now_ms: i64) -> Self {
+    pub fn build(snapshot: &Snapshot, range: Range, tab: Tab, now_ms: i64) -> Self {
         let slots = color_slots(snapshot);
-        let range = &snapshot.history[snapshot.history.len().saturating_sub(days as usize)..];
-        let cost: f64 = range.iter().map(|day| day.cost).sum();
-        let count = range.len().max(1);
-        let (legend, columns) = chart(range, &slots);
+        let week = snapshot.limit_week.as_ref();
+        let range = match range {
+            Range::LimitWeek if week.is_none() => LIMIT_WEEK_FALLBACK,
+            range => range,
+        };
+        // The week, when it is what is shown.
+        let in_week = week.filter(|_| range == Range::LimitWeek);
+        let shown: Vec<DayUsage> = if let Some(week) = in_week {
+            limit_week_days(&snapshot.history, week)
+        } else {
+            let days = match range {
+                Range::Days(days) => days as usize,
+                Range::LimitWeek => 7,
+            };
+            snapshot.history[snapshot.history.len().saturating_sub(days)..].to_vec()
+        };
+        let shown = shown.as_slice();
+        let (cost, range_summary, range_note, by_model) = if let Some(week) = in_week {
+            let since = local_time(week.start_ms, "%a %H:%M");
+            let days_in = ((now_ms - week.start_ms) as f64 / DAY_MS as f64).max(1.0);
+            (
+                week.cost,
+                format!(
+                    "{} since the reset {since} · {} a day",
+                    money(week.cost),
+                    money(week.cost / days_in)
+                ),
+                format!("since {since}"),
+                week.models
+                    .iter()
+                    .take(BY_MODEL_ROWS)
+                    .map(|(model, cost)| model_bar(model, *cost, &slots))
+                    .collect(),
+            )
+        } else {
+            let cost: f64 = shown.iter().map(|day| day.cost).sum();
+            (
+                cost,
+                format!(
+                    "{} over {} days · {} a day",
+                    money(cost),
+                    shown.len(),
+                    money(cost / shown.len().max(1) as f64)
+                ),
+                format!("last {} days", shown.len()),
+                by_model(shown, &slots),
+            )
+        };
+        let stats = snapshot
+            .ranged_sessions
+            .iter()
+            .find(|ranged| ranged.range == range)
+            .map_or(&snapshot.sessions, |ranged| &ranged.stats);
+        let (legend, columns) = chart(shown, &slots);
         let max = columns
             .iter()
             .map(|column| column.total)
@@ -129,22 +221,23 @@ impl StatsModel {
         let top = (step * (max / step).ceil()).max(step);
         Self {
             tiles: tiles(snapshot),
-            days,
-            range_summary: format!(
-                "{} over {} days · {} a day",
-                money(cost),
-                range.len(),
-                money(cost / count as f64)
-            ),
+            range,
+            has_limit_week: week.is_some(),
+            // The limit week starts at its reset: no line to say so.
+            resets: week
+                .filter(|_| in_week.is_none())
+                .map_or_else(Vec::new, |week| reset_marks(week.resets_at_ms, shown)),
+            range_note,
+            range_summary,
             legend,
             columns,
             step,
             top,
-            by_model: by_model(range, &slots),
+            by_model,
             by_kind: by_kind(snapshot),
-            session_stats: session_stats(snapshot),
+            session_stats: session_stats(stats),
             tab,
-            sessions: sessions(snapshot, tab, now_ms),
+            sessions: sessions(stats, tab, cost, now_ms),
             models: snapshot
                 .models
                 .iter()
@@ -290,13 +383,89 @@ fn by_model(range: &[DayUsage], slots: &Slots) -> Vec<Bar> {
     costs_by_model(range)
         .into_iter()
         .take(BY_MODEL_ROWS)
-        .map(|(model, cost)| Bar {
-            series: Some(slots.of(&model)),
-            name: model,
-            note: None,
-            value: cost,
-            label: money(cost),
+        .map(|(model, cost)| model_bar(&model, cost, slots))
+        .collect()
+}
+
+fn model_bar(model: &str, cost: f64, slots: &Slots) -> Bar {
+    Bar {
+        series: Some(slots.of(model)),
+        name: model.to_owned(),
+        note: None,
+        value: cost,
+        label: money(cost),
+    }
+}
+
+/// The limit week's days, from the one it began on, which it shares with the
+/// last week: that day only from the reset on, by what the week has spent on
+/// each model less what the days after it have.
+fn limit_week_days(history: &[DayUsage], week: &LimitWeek) -> Vec<DayUsage> {
+    let first = sl_usage::local_date(week.start_ms);
+    let from = history
+        .iter()
+        .position(|day| day.date >= first)
+        .unwrap_or(history.len());
+    let mut days = history[from..].to_vec();
+    let Some((head, rest)) = days.split_first_mut() else {
+        return days;
+    };
+    if head.date != first {
+        return days;
+    }
+    let later = |model: &str| -> f64 {
+        rest.iter()
+            .flat_map(|day| &day.models)
+            .filter(|day_model| day_model.model == model)
+            .map(|day_model| day_model.cost)
+            .sum()
+    };
+    for day_model in &mut head.models {
+        let in_week = week
+            .models
+            .iter()
+            .find(|(model, _)| *model == day_model.model)
+            .map_or(0.0, |(_, cost)| *cost);
+        // What the store rounds can leave a hair below zero.
+        day_model.cost = (in_week - later(&day_model.model)).clamp(0.0, day_model.cost);
+    }
+    head.models.retain(|day_model| day_model.cost > 0.0);
+    head.cost = head.models.iter().map(|day_model| day_model.cost).sum();
+    days
+}
+
+/// `at_ms` in local time, as `format` has it.
+fn local_time(at_ms: i64, format: &str) -> String {
+    chrono::DateTime::from_timestamp_millis(at_ms)
+        .map(|at| at.with_timezone(&chrono::Local).format(format).to_string())
+        .unwrap_or_default()
+}
+
+/// Where the weekly limit resetting next at `resets_at_ms` reset before,
+/// among `days`: a week apart, back from the next. Only those in the past:
+/// the next one is past the chart's end.
+fn reset_marks(resets_at_ms: i64, days: &[DayUsage]) -> Vec<ResetMark> {
+    (1..)
+        .map(|weeks| resets_at_ms - weeks * predictions::WEEKLY_WINDOW_MS)
+        .map_while(|at| {
+            let local = chrono::DateTime::from_timestamp_millis(at)?.with_timezone(&chrono::Local);
+            let date = local.format("%Y-%m-%d").to_string();
+            let first = days.first()?;
+            (date >= first.date).then(|| {
+                let column = days.iter().position(|day| day.date == date)?;
+                let midnight = local
+                    .date_naive()
+                    .and_hms_opt(0, 0, 0)?
+                    .and_local_timezone(chrono::Local)
+                    .earliest()?
+                    .timestamp_millis();
+                Some(ResetMark {
+                    column,
+                    fraction: ((at - midnight) as f64 / DAY_MS as f64).clamp(0.0, 1.0),
+                })
+            })
         })
+        .flatten()
         .collect()
 }
 
@@ -315,8 +484,7 @@ fn by_kind(snapshot: &Snapshot) -> Vec<Bar> {
         .collect()
 }
 
-fn session_stats(snapshot: &Snapshot) -> Vec<(&'static str, String)> {
-    let stats = &snapshot.sessions;
+fn session_stats(stats: &SessionStats) -> Vec<(&'static str, String)> {
     let dash = || "—".to_owned();
     vec![
         ("Sessions", whole(stats.count as u64)),
@@ -341,16 +509,28 @@ fn session_stats(snapshot: &Snapshot) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn sessions(snapshot: &Snapshot, tab: Tab, now_ms: i64) -> Vec<SessionRow> {
-    let list = match tab {
-        Tab::Latest => &snapshot.sessions.latest,
-        Tab::Top => &snapshot.sessions.top,
+/// The tab's sessions, each with its share of `total`, the range's cost.
+fn sessions(stats: &SessionStats, tab: Tab, total: f64, now_ms: i64) -> Vec<SessionRow> {
+    let list: &[LatestSession] = match tab {
+        Tab::Latest => &stats.latest,
+        Tab::Top => &stats.top,
     };
     list.iter()
         .map(|session| SessionRow {
             project: session.project.clone(),
             session: session.session_id.chars().take(8).collect(),
             cost: money(session.cost),
+            share: if total > 0.0 {
+                format!("{:.0}%", session.cost / total * 100.0)
+            } else {
+                String::new()
+            },
+            // Half a cent either way is the same money.
+            lifetime: if session.lifetime_cost - session.cost >= 0.005 {
+                money(session.lifetime_cost)
+            } else {
+                String::new()
+            },
             tokens: compact(session.total_tokens as f64),
             messages: whole(session.messages as u64),
             last_active: ago(now_ms.saturating_sub(session.last_activity_ms)),
@@ -401,7 +581,7 @@ pub fn ago(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{DayModel, LatestSession, ModelUsage};
+    use crate::snapshot::{DayModel, ModelUsage, RangedSessions};
 
     const NOW: i64 = 1_788_200_000_000;
 
@@ -471,16 +651,16 @@ mod tests {
         }));
         let snapshot = snapshot(history);
 
-        for days in RANGES {
-            let model = StatsModel::build(&snapshot, days, Tab::Latest, NOW);
+        for range in RANGES {
+            let model = StatsModel::build(&snapshot, range, Tab::Latest, NOW);
             let names: Vec<_> = model
                 .legend
                 .iter()
                 .map(|entry| entry.name.as_str())
                 .collect();
-            assert_eq!(names, ["a", "b", "c", "d", "Other"], "{days} days");
+            assert_eq!(names, ["a", "b", "c", "d", "Other"], "{range:?}");
         }
-        let model = StatsModel::build(&snapshot, 90, Tab::Latest, NOW);
+        let model = StatsModel::build(&snapshot, Range::Days(90), Tab::Latest, NOW);
         let old = model
             .by_model
             .iter()
@@ -506,7 +686,7 @@ mod tests {
                 ("f", 0.5),
             ],
         )]);
-        let model = StatsModel::build(&snapshot, 7, Tab::Latest, NOW);
+        let model = StatsModel::build(&snapshot, Range::Days(7), Tab::Latest, NOW);
         let column = &model.columns[0];
         assert_eq!(column.parts, [5.0, 4.0, 3.0, 2.0, 1.5]);
         assert_eq!(column.total, 15.5);
@@ -530,7 +710,7 @@ mod tests {
                 ..ModelUsage::default()
             },
         ];
-        let model = StatsModel::build(&snapshot, 7, Tab::Latest, NOW);
+        let model = StatsModel::build(&snapshot, Range::Days(7), Tab::Latest, NOW);
         assert_eq!(model.legend.len(), 2);
         assert_eq!(model.columns[0].parts, [5.0, 4.0]);
     }
@@ -542,7 +722,7 @@ mod tests {
                 .map(|d| day(&format!("2026-10-{d:02}"), &[("a", f64::from(d))]))
                 .collect(),
         );
-        let model = StatsModel::build(&snapshot, 7, Tab::Latest, NOW);
+        let model = StatsModel::build(&snapshot, Range::Days(7), Tab::Latest, NOW);
         assert_eq!(model.columns.len(), 7);
         assert_eq!(model.columns[0].short, "Oct 4");
         assert_eq!(model.range_summary, "$49.00 over 7 days · $7.00 a day");
@@ -558,24 +738,31 @@ mod tests {
             messages: 1_234,
             first_seen_ms: 0,
             last_activity_ms: NOW - 2 * 3_600_000,
+            lifetime_cost: cost,
         };
         let mut snapshot = snapshot(Vec::new());
         snapshot.sessions.latest = vec![session("0123456789abcdef", 1.0)];
         snapshot.sessions.top = vec![session("fedcba9876543210", 99.0)];
-        let latest = StatsModel::build(&snapshot, 7, Tab::Latest, NOW).sessions;
+        snapshot.ranged_sessions = vec![RangedSessions {
+            range: Range::Days(7),
+            stats: snapshot.sessions.clone(),
+        }];
+        let latest = StatsModel::build(&snapshot, Range::Days(7), Tab::Latest, NOW).sessions;
         assert_eq!(
             latest[0],
             SessionRow {
                 project: "Developer-statusline".into(),
                 session: "01234567".into(),
                 cost: "$1.00".into(),
+                share: String::new(),
+                lifetime: String::new(),
                 tokens: "1.5M".into(),
                 messages: "1,234".into(),
                 last_active: "2h ago".into(),
             }
         );
         assert_eq!(
-            StatsModel::build(&snapshot, 7, Tab::Top, NOW).sessions[0].session,
+            StatsModel::build(&snapshot, Range::Days(7), Tab::Top, NOW).sessions[0].session,
             "fedcba98"
         );
     }
@@ -584,8 +771,137 @@ mod tests {
     fn token_kinds_carry_their_share() {
         let mut snapshot = snapshot(Vec::new());
         snapshot.token_breakdown = vec![("Cache Read".into(), 979), ("Output".into(), 21)];
-        let bars = StatsModel::build(&snapshot, 7, Tab::Latest, NOW).by_kind;
+        let bars = StatsModel::build(&snapshot, Range::Days(7), Tab::Latest, NOW).by_kind;
         assert_eq!(bars[0].note.as_deref(), Some("97.9%"));
         assert_eq!(bars[1].label, "21");
+    }
+
+    /// Local midnight of `date`, plus `hours`.
+    fn local_ms(date: &str, hours: f64) -> i64 {
+        NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis()
+            + sl_core::num::trunc_i64(hours * 3_600_000.0)
+    }
+
+    fn ranged_session(id: &str, cost: f64, lifetime_cost: f64) -> LatestSession {
+        LatestSession {
+            session_id: id.to_owned(),
+            project: "p".to_owned(),
+            cost,
+            total_tokens: 0,
+            messages: 0,
+            first_seen_ms: 0,
+            last_activity_ms: NOW,
+            lifetime_cost,
+        }
+    }
+
+    #[test]
+    fn sessions_are_ranked_and_shared_within_the_range() {
+        let mut snapshot = snapshot(
+            (1..=10)
+                .map(|d| day(&format!("2026-10-{d:02}"), &[("a", 10.0)]))
+                .collect(),
+        );
+        // All time, an old session tops the list; it is not in these 3 days.
+        snapshot.sessions.top = vec![ranged_session("old", 500.0, 500.0)];
+        let stats = SessionStats {
+            top: vec![
+                ranged_session("big", 15.0, 15.0),
+                ranged_session("long", 9.0, 200.0),
+            ],
+            ..SessionStats::default()
+        };
+        snapshot.ranged_sessions = vec![RangedSessions {
+            range: Range::Days(3),
+            stats,
+        }];
+        let model = StatsModel::build(&snapshot, Range::Days(3), Tab::Top, NOW);
+        let rows: Vec<(&str, &str, &str, &str)> = model
+            .sessions
+            .iter()
+            .map(|s| {
+                (
+                    s.session.as_str(),
+                    s.cost.as_str(),
+                    s.share.as_str(),
+                    s.lifetime.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("big", "$15.00", "50%", ""),
+                ("long", "$9.00", "30%", "$200.00")
+            ],
+            "a share of the range's $30, and all time only where it says more"
+        );
+        assert_eq!(model.range_note, "last 3 days");
+        assert_eq!(
+            StatsModel::build(&snapshot, Range::Days(7), Tab::Top, NOW).sessions[0].session,
+            "old",
+            "a range with no sessions of its own falls back to all time"
+        );
+    }
+
+    #[test]
+    fn the_limit_week_runs_from_its_reset_and_marks_the_resets_before() {
+        let mut snapshot = snapshot(
+            (1..=20)
+                .map(|d| day(&format!("2026-10-{d:02}"), &[("a", 10.0)]))
+                .collect(),
+        );
+        let now = local_ms("2026-10-20", 9.0);
+        // Reset Tuesdays at 14:00: the week began on the 13th.
+        let resets_at_ms = local_ms("2026-10-20", 14.0);
+        snapshot.limit_week = Some(LimitWeek {
+            start_ms: resets_at_ms - predictions::WEEKLY_WINDOW_MS,
+            resets_at_ms,
+            // 7 days after the 13th at $10, and $5 of the 13th's $10.
+            cost: 75.0,
+            models: vec![("a".into(), 75.0)],
+        });
+        let model = StatsModel::build(&snapshot, Range::LimitWeek, Tab::Latest, now);
+        assert_eq!(model.range, Range::LimitWeek);
+        assert_eq!(model.columns.len(), 8, "the 13th to the 20th");
+        assert_eq!(model.columns[0].short, "Oct 13");
+        assert!(
+            model.range_summary.starts_with("$75.00 since the reset "),
+            "{}",
+            model.range_summary
+        );
+        assert_eq!(
+            model.by_model[0].label, "$75.00",
+            "on the clock, not the days'"
+        );
+        assert_eq!(
+            model.columns[0].total, 5.0,
+            "the first day from the reset on"
+        );
+        assert_eq!(model.columns[1].total, 10.0);
+        assert!(model.resets.is_empty(), "it starts at its reset");
+        let eight = StatsModel::build(&snapshot, Range::Days(8), Tab::Latest, now);
+        assert_eq!(eight.resets.len(), 1);
+        assert_eq!(eight.resets[0].column, 0, "the 13th, first of 8 days");
+        assert!((eight.resets[0].fraction - 14.0 / 24.0).abs() < 0.05);
+
+        let month = StatsModel::build(&snapshot, Range::Days(30), Tab::Latest, now);
+        let columns: Vec<usize> = month.resets.iter().map(|mark| mark.column).collect();
+        assert_eq!(columns, [12, 5], "the 13th and the 6th, newest first");
+
+        snapshot.limit_week = None;
+        let none = StatsModel::build(&snapshot, Range::LimitWeek, Tab::Latest, now);
+        assert_eq!(
+            (none.range, none.has_limit_week, none.resets.len()),
+            (Range::Days(7), false, 0),
+            "no limit week: the last 7 days stand in"
+        );
     }
 }

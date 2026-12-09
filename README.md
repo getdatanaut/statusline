@@ -150,9 +150,13 @@ window). On the spend line, an **Auto caffeinate** switch (on by default, rememb
 launches) keeps the Mac from idle-sleeping while any session is working; sessions in
 `/rc` keep it awake either way. The **Stats** button (the chart beside Quit) opens a native window with
 the rest: today / this week / this month
-(and where the month is heading) / all time, daily cost over 7, 30 or 90 days
-stacked by model, cost by model, tokens by kind, session averages with the
-latest and the most expensive sessions, and every model with its tier.
+(and where the month is heading) / all time, daily cost over 3, 7, 30 or 90 days
+or the **Limit Week** (from the weekly limit's last reset, on the clock; Claude
+Code and Codex alone, as All has two) stacked by model with a dotted line at each
+weekly reset, cost by model, tokens by kind, and the range's sessions: their
+averages, the latest and the most expensive, each with its cost within the
+range, its share of the range, and its cost over all time where that is more;
+then every model with its tier.
 `statusline-tray --stats-preview <snapshot.json> [<out.png> [light|dark]]`
 opens just that window over a `--dump-snapshot` file, or renders it to a PNG;
 `--icon-preview <prefix>` draws the menu bar icon's states, the meters in both

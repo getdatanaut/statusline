@@ -52,6 +52,40 @@ pub const LATEST_SESSIONS: usize = 10;
 /// Days of per-day history the Stats window can chart, ending today.
 pub const HISTORY_DAYS: usize = 90;
 
+/// The ranges of days the Stats window offers, each ending today.
+pub const DAY_RANGES: [u32; 4] = [3, 7, 30, 90];
+
+/// A span of time the Stats window shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Range {
+    /// The last this many calendar days, today included.
+    Days(u32),
+    /// The weekly limit's window so far: from its start, on the clock, to now.
+    LimitWeek,
+}
+
+/// One range's Sessions section: every session's use within the range alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangedSessions {
+    pub range: Range,
+    pub stats: SessionStats,
+}
+
+/// The weekly limit's window so far, for the Stats window's "Limit week".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitWeek {
+    /// When the window started: its reset, a week before the next.
+    pub start_ms: i64,
+    pub resets_at_ms: i64,
+    /// Spent since `start_ms`.
+    pub cost: f64,
+    /// Each model's cost since `start_ms`, costliest first.
+    pub models: Vec<(String, f64)>,
+}
+
 /// One period's folded totals (a day, a week, a month, ...).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -164,6 +198,9 @@ pub struct LatestSession {
     pub messages: usize,
     pub first_seen_ms: i64,
     pub last_activity_ms: i64,
+    /// The session's cost over all time, where `cost` is a range's share.
+    #[serde(default)]
+    pub lifetime_cost: f64,
 }
 
 /// The Stats window's Sessions section, folded from every session summary.
@@ -298,6 +335,15 @@ pub struct Snapshot {
     /// all are omitted rather than rendered as zero rows.
     pub token_breakdown: Vec<(String, u64)>,
     pub sessions: SessionStats,
+    /// The Sessions section for each of the Stats window's ranges: each of
+    /// [`DAY_RANGES`], and [`Range::LimitWeek`] when there is a limit week.
+    #[serde(default)]
+    pub ranged_sessions: Vec<RangedSessions>,
+    /// The weekly limit's window so far, on the Claude Code and Codex views;
+    /// `None` with no weekly limit seen, and under All, whose two limits keep
+    /// weeks of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_week: Option<LimitWeek>,
     /// `None` when no block is active -- idle for over 5 hours, or no usage
     /// at all.
     pub current_block: Option<CurrentBlock>,
@@ -357,6 +403,13 @@ impl Snapshot {
             prev_day_date: shift_days(&today_date, -1),
             prev_week_start_date: shift_days(&week_start_date, -7),
             history: fold_history(&HashMap::new(), &today_date),
+            ranged_sessions: DAY_RANGES
+                .iter()
+                .map(|days| RangedSessions {
+                    range: Range::Days(*days),
+                    stats: SessionStats::default(),
+                })
+                .collect(),
             today_date,
             week_start_date,
             ..Self::default()
@@ -394,7 +447,7 @@ pub fn build_snapshot(
     capture: Option<&LimitsCapture>,
     now_ms: i64,
 ) -> Snapshot {
-    assemble(fold_totals(totals, now_ms).folded, capture, now_ms)
+    assemble(fold_totals(totals, now_ms, None).folded, capture, now_ms)
 }
 
 /// What a snapshot is folded from, whichever cache it came out of: the
@@ -402,6 +455,8 @@ pub fn build_snapshot(
 /// totals [`UsageTotals`] the tray runs on.
 struct Folded {
     daily: HashMap<String, HashMap<String, ModelAggregate>>,
+    ranged_sessions: Vec<RangedSessions>,
+    limit_week: Option<LimitWeek>,
     models: Vec<ModelUsage>,
     token_breakdown: Vec<(String, u64)>,
     current_block: Option<CurrentBlock>,
@@ -420,7 +475,8 @@ fn build_snapshot_from_records(
 ) -> Snapshot {
     let records: Vec<&UsageRecord> = cache.all_records().collect();
     let models = fold_models(&records);
-    let sessions = fold_sessions(&session_summaries(cache), &models);
+    let summaries = session_summaries(cache);
+    let sessions = fold_sessions(&summaries, &models, &lifetimes(summaries.iter()));
     assemble(
         Folded {
             daily: cache.daily_model_aggregates(),
@@ -430,6 +486,8 @@ fn build_snapshot_from_records(
             record_count: cache.record_count(),
             models,
             sessions,
+            ranged_sessions: Vec::new(),
+            limit_week: None,
         },
         capture,
         now_ms,
@@ -488,6 +546,8 @@ fn assemble(folded: Folded, capture: Option<&LimitsCapture>, now_ms: i64) -> Sna
         models: folded.models,
         token_breakdown: folded.token_breakdown,
         sessions: folded.sessions,
+        ranged_sessions: folded.ranged_sessions,
+        limit_week: folded.limit_week,
         current_block: folded.current_block,
         rate_limits: fold_rate_limits(capture),
         codex_limits: None,
@@ -543,7 +603,11 @@ pub fn build_snapshots(
     codex_limits: Option<LimitsSnapshot>,
     now_ms: i64,
 ) -> Snapshots {
-    let claude_folded = fold_totals(claude, now_ms);
+    let claude_reset = weekly_reset(
+        fold_rate_limits(capture).and_then(|limits| limits.seven_day),
+        now_ms,
+    );
+    let claude_folded = fold_totals(claude, now_ms, claude_reset);
     let Some(codex) = codex else {
         return Snapshots {
             claude: assemble(claude_folded.folded, capture, now_ms),
@@ -551,9 +615,10 @@ pub fn build_snapshots(
             all: None,
         };
     };
-    let codex_folded = fold_totals(codex, now_ms);
+    let codex_reset = weekly_reset(codex_limits.and_then(|limits| limits.seven_day), now_ms);
+    let codex_folded = fold_totals(codex, now_ms, codex_reset);
 
-    let merged = merge_folded(&claude_folded, &codex_folded, {
+    let merged = merge_folded(&claude_folded, &codex_folded, &local_date(now_ms), {
         let since = now_ms - MERGED_BLOCK_LOOKBACK_MS;
         let mut entries = claude.entries_since(since);
         entries.extend(codex.entries_since(since));
@@ -571,14 +636,102 @@ pub fn build_snapshots(
     }
 }
 
+/// When the weekly `window` in progress at `now_ms` resets: one a week long
+/// (Codex's say how long theirs are) that has not reset yet.
+fn weekly_reset(window: Option<LimitWindow>, now_ms: i64) -> Option<i64> {
+    let window = window.filter(|window| {
+        window.window_minutes.is_none_or(|minutes| {
+            i64::from(minutes) * 60_000 == crate::predictions::WEEKLY_WINDOW_MS
+        })
+    })?;
+    window
+        .resets_at_ms
+        .filter(|at| *at > now_ms && *at - crate::predictions::WEEKLY_WINDOW_MS <= now_ms)
+}
+
 /// One store's fold, with the full session summaries kept for a merge.
 struct StoreFold {
     folded: Folded,
     summaries: Vec<SessionSummary>,
     tokens: TokenTotals,
+    /// Each of [`DAY_RANGES`] with its sessions' use within it.
+    by_days: Vec<(u32, Vec<SessionSummary>)>,
 }
 
-fn fold_totals(totals: &UsageTotals, now_ms: i64) -> StoreFold {
+/// The first day of the `days` ending `today`.
+fn first_day(today: &str, days: u32) -> String {
+    shift_days(today, 1 - i64::from(days))
+}
+
+/// Each model's use on `first_day` and after, as [`rank_models`] orders them.
+fn range_models(
+    daily: &HashMap<String, HashMap<String, ModelAggregate>>,
+    first_day: &str,
+) -> Vec<ModelUsage> {
+    let mut by_model: HashMap<&str, ModelUsage> = HashMap::new();
+    for (_, by) in daily.iter().filter(|(date, _)| date.as_str() >= first_day) {
+        for (model, aggregate) in by {
+            let usage = by_model.entry(model).or_insert_with(|| ModelUsage {
+                model: model.clone(),
+                ..ModelUsage::default()
+            });
+            usage.cost += aggregate.cost;
+            usage.tokens = usage.tokens.saturating_add(aggregate.total_tokens());
+            usage.output_tokens = usage.output_tokens.saturating_add(aggregate.output_tokens);
+        }
+    }
+    rank_models(by_model.into_values().collect())
+}
+
+/// Each session's cost over all time, by id.
+fn lifetimes<'a>(summaries: impl Iterator<Item = &'a SessionSummary>) -> HashMap<String, f64> {
+    summaries
+        .map(|summary| (summary.session_id.clone(), summary.cost))
+        .collect()
+}
+
+/// `totals`' use since the weekly window resetting at `resets_at_ms` began,
+/// and its Sessions section.
+fn fold_limit_week(
+    totals: &UsageTotals,
+    resets_at_ms: i64,
+    lifetime: &HashMap<String, f64>,
+) -> (LimitWeek, RangedSessions) {
+    let start_ms = resets_at_ms - crate::predictions::WEEKLY_WINDOW_MS;
+    let since = totals.since(start_ms);
+    let models = rank_models(
+        since
+            .models
+            .into_iter()
+            .map(|(model, totals)| ModelUsage {
+                model,
+                cost: totals.cost,
+                tokens: totals.tokens,
+                output_tokens: totals.output_tokens,
+                missing_pricing: totals.unpriced,
+            })
+            .collect(),
+    );
+    let sessions = RangedSessions {
+        range: Range::LimitWeek,
+        stats: fold_sessions(&since.sessions, &models, lifetime),
+    };
+    let week = LimitWeek {
+        start_ms,
+        resets_at_ms,
+        cost: models.iter().map(|usage| usage.cost).sum(),
+        models: models
+            .into_iter()
+            .filter(|usage| usage.cost > 0.0)
+            .map(|usage| (usage.model, usage.cost))
+            .collect(),
+    };
+    (week, sessions)
+}
+
+/// `limit_reset_ms`: when the weekly limit's window in progress resets, for
+/// its "Limit week".
+fn fold_totals(totals: &UsageTotals, now_ms: i64, limit_reset_ms: Option<i64>) -> StoreFold {
     let models = rank_models(
         totals
             .model_totals()
@@ -593,26 +746,63 @@ fn fold_totals(totals: &UsageTotals, now_ms: i64) -> StoreFold {
             .collect(),
     );
     let summaries = totals.session_summaries();
+    let lifetime = lifetimes(summaries.iter());
     let tokens = totals.token_totals();
+    let daily = totals.daily_model_aggregates();
+    let today = local_date(now_ms);
+    let by_days: Vec<(u32, Vec<SessionSummary>)> = DAY_RANGES
+        .iter()
+        .map(|days| {
+            (
+                *days,
+                totals.session_summaries_from_day(&first_day(&today, *days)),
+            )
+        })
+        .collect();
+    let mut ranged_sessions: Vec<RangedSessions> = by_days
+        .iter()
+        .map(|(days, summaries)| RangedSessions {
+            range: Range::Days(*days),
+            stats: fold_sessions(
+                summaries,
+                &range_models(&daily, &first_day(&today, *days)),
+                &lifetime,
+            ),
+        })
+        .collect();
+    let limit_week = limit_reset_ms.map(|resets_at_ms| {
+        let (week, sessions) = fold_limit_week(totals, resets_at_ms, &lifetime);
+        ranged_sessions.push(sessions);
+        week
+    });
     StoreFold {
         folded: Folded {
-            daily: totals.daily_model_aggregates(),
+            daily,
+            ranged_sessions,
+            limit_week,
             token_breakdown: rank_token_breakdown(tokens),
             current_block: totals.active_block(now_ms).map(current_block_of),
             total_cost: totals.total_cost(),
             record_count: totals.record_count(),
-            sessions: fold_sessions(&summaries, &models),
+            sessions: fold_sessions(&summaries, &models, &lifetime),
             models,
         },
         summaries,
         tokens,
+        by_days,
     }
 }
 
 /// Two stores' folds as one: day and model rollups summed (the two never share
 /// a model name, but summing is right if they ever did), every session summary
-/// folded together, and `current_block` as given.
-fn merge_folded(a: &StoreFold, b: &StoreFold, current_block: Option<CurrentBlock>) -> Folded {
+/// folded together, and `current_block` as given. No limit week: each store's
+/// limit keeps a week of its own.
+fn merge_folded(
+    a: &StoreFold,
+    b: &StoreFold,
+    today: &str,
+    current_block: Option<CurrentBlock>,
+) -> Folded {
     let mut daily = a.folded.daily.clone();
     for (date, by_model) in &b.folded.daily {
         let day = daily.entry(date.clone()).or_default();
@@ -634,14 +824,31 @@ fn merge_folded(a: &StoreFold, b: &StoreFold, current_block: Option<CurrentBlock
         merged.missing_pricing |= usage.missing_pricing;
     }
     let models = rank_models(models.into_values().collect());
-    let mut summaries: Vec<SessionSummary> =
-        a.summaries.iter().chain(&b.summaries).cloned().collect();
     // `fold_sessions` takes them costliest first, as one store hands them over.
-    summaries.sort_by(|x, y| {
-        y.cost
-            .partial_cmp(&x.cost)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let merged = |a: &[SessionSummary], b: &[SessionSummary]| {
+        let mut summaries: Vec<SessionSummary> = a.iter().chain(b).cloned().collect();
+        summaries.sort_by(|x, y| {
+            y.cost
+                .partial_cmp(&x.cost)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        summaries
+    };
+    let summaries = merged(&a.summaries, &b.summaries);
+    let lifetime = lifetimes(summaries.iter());
+    let ranged_sessions = a
+        .by_days
+        .iter()
+        .zip(&b.by_days)
+        .map(|((days, a), (_, b))| RangedSessions {
+            range: Range::Days(*days),
+            stats: fold_sessions(
+                &merged(a, b),
+                &range_models(&daily, &first_day(today, *days)),
+                &lifetime,
+            ),
+        })
+        .collect();
     let tokens = TokenTotals {
         input: a.tokens.input.saturating_add(b.tokens.input),
         output: a.tokens.output.saturating_add(b.tokens.output),
@@ -650,11 +857,13 @@ fn merge_folded(a: &StoreFold, b: &StoreFold, current_block: Option<CurrentBlock
     };
     Folded {
         daily,
+        ranged_sessions,
+        limit_week: None,
         token_breakdown: rank_token_breakdown(tokens),
         current_block,
         total_cost: a.folded.total_cost + b.folded.total_cost,
         record_count: a.folded.record_count + b.folded.record_count,
-        sessions: fold_sessions(&summaries, &models),
+        sessions: fold_sessions(&summaries, &models, &lifetime),
         models,
     }
 }
@@ -853,8 +1062,14 @@ fn fold_current_block(records: &[&UsageRecord], now_ms: i64) -> Option<CurrentBl
     })
 }
 
-/// Fold every session summary into the Stats window's session numbers.
-fn fold_sessions(summaries: &[SessionSummary], models: &[ModelUsage]) -> SessionStats {
+/// Fold session summaries -- of all time, or a range's share -- into the Stats
+/// window's session numbers. `models` are the same span's; `lifetime` is each
+/// session's cost over all time.
+fn fold_sessions(
+    summaries: &[SessionSummary],
+    models: &[ModelUsage],
+    lifetime: &HashMap<String, f64>,
+) -> SessionStats {
     let count = summaries.len();
     let (mut cost, mut tokens, mut input_tokens, mut output_tokens) = (0.0, 0u64, 0u64, 0u64);
     for summary in summaries {
@@ -882,19 +1097,23 @@ fn fold_sessions(summaries: &[SessionSummary], models: &[ModelUsage]) -> Session
         latest: latest
             .into_iter()
             .take(LATEST_SESSIONS)
-            .map(listed_session)
+            .map(|summary| listed_session(summary, lifetime))
             .collect(),
         // `summaries` arrive costliest first.
         top: summaries
             .iter()
             .take(LATEST_SESSIONS)
-            .map(listed_session)
+            .map(|summary| listed_session(summary, lifetime))
             .collect(),
     }
 }
 
-fn listed_session(summary: &SessionSummary) -> LatestSession {
+fn listed_session(summary: &SessionSummary, lifetime: &HashMap<String, f64>) -> LatestSession {
     LatestSession {
+        lifetime_cost: lifetime
+            .get(&summary.session_id)
+            .copied()
+            .unwrap_or(summary.cost),
         session_id: summary.session_id.clone(),
         project: short_project(&summary.project_path),
         cost: summary.cost,
@@ -1696,7 +1915,7 @@ mod tests {
             summary("aaa", 3.0, 100, 200, 3_000),
             summary("bbb", 1.0, 100, 200, 1_000),
         ];
-        let stats = fold_sessions(&summaries, &[]);
+        let stats = fold_sessions(&summaries, &[], &HashMap::new());
 
         assert_eq!(stats.count, 2);
         assert_eq!(stats.avg_cost, 2.0);
@@ -1728,7 +1947,7 @@ mod tests {
                 )
             })
             .collect();
-        let stats = fold_sessions(&summaries, &[]);
+        let stats = fold_sessions(&summaries, &[], &HashMap::new());
         assert_eq!(stats.latest.len(), LATEST_SESSIONS);
         assert_eq!(
             stats.latest[0].session_id,
@@ -1739,7 +1958,7 @@ mod tests {
 
     #[test]
     fn fold_sessions_on_no_sessions_is_all_zeroes_not_nan() {
-        let stats = fold_sessions(&[], &[]);
+        let stats = fold_sessions(&[], &[], &HashMap::new());
         assert_eq!(stats.count, 0);
         assert_eq!(stats.avg_cost, 0.0);
         assert_eq!(stats.avg_tokens, 0);
@@ -1972,9 +2191,26 @@ mod tests {
             from_totals.record_count, 64,
             "32 + 33 records, the shared message counted once"
         );
+        // The ranges' sessions have no record-level oracle; with every record
+        // in the last few days, the longest range's are all time's.
+        let ninety = from_totals
+            .ranged_sessions
+            .iter()
+            .find(|ranged| ranged.range == Range::Days(90))
+            .expect("every day range is folded");
         approx_eq(
-            &serde_json::to_value(&from_totals).unwrap(),
-            &serde_json::to_value(&from_records).unwrap(),
+            &serde_json::to_value(&ninety.stats).unwrap(),
+            &serde_json::to_value(&from_totals.sessions).unwrap(),
+            "90 days",
+        );
+        let without_ranges = |snapshot: &Snapshot| {
+            let mut value = serde_json::to_value(snapshot).unwrap();
+            value.as_object_mut().unwrap().remove("rangedSessions");
+            value
+        };
+        approx_eq(
+            &without_ranges(&from_totals),
+            &without_ranges(&from_records),
             "snapshot",
         );
     }
@@ -2059,6 +2295,50 @@ mod tests {
         let mut totals = UsageTotals::empty_for(&fixture.cache_dir, sl_usage::Source::Codex);
         totals.refresh_files(&[file], pricing(), RefreshMode::Incremental);
         totals
+    }
+
+    #[test]
+    fn a_weekly_limit_gives_its_view_a_limit_week_on_the_clock() {
+        let fixture = Fixture::new("limit-week");
+        let now = now_ms();
+        let resets_at_ms = now + 2 * 3_600_000;
+        let start = resets_at_ms - crate::predictions::WEEKLY_WINDOW_MS;
+        // One session before the week began, one after.
+        fixture.write_session(
+            "before",
+            &format!("{}\n", line(start - 60_000, "a", 1_000_000, 10)),
+        );
+        fixture.write_session("after", &format!("{}\n", line(now - 60_000, "b", 10, 1)));
+        let claude = fixture.totals();
+        let codex = codex_store(&fixture, &[(now - 30_000, "r1", 50, 5)]);
+        let capture = capture(&format!(
+            r#"{{"captured_at_ms": {now}, "rate_limits": {{"seven_day": {{"used_percentage": 9, "resets_at": {}}}}}}}"#,
+            resets_at_ms / 1000
+        ));
+        let views = build_snapshots(&claude, Some(&codex), Some(&capture), None, now);
+
+        let week = views.claude.limit_week.as_ref().expect("a weekly limit");
+        assert_eq!(
+            week.start_ms,
+            resets_at_ms / 1000 * 1000 - crate::predictions::WEEKLY_WINDOW_MS
+        );
+        let ranged = views
+            .claude
+            .ranged_sessions
+            .iter()
+            .find(|ranged| ranged.range == Range::LimitWeek)
+            .expect("its sessions");
+        assert_eq!(ranged.stats.count, 1, "only what was used since it began");
+        assert_eq!(ranged.stats.top[0].session_id, "after");
+        assert!((week.cost - ranged.stats.top[0].cost).abs() < 1e-9);
+        assert!(
+            views.all.as_ref().unwrap().limit_week.is_none(),
+            "All has two weeks"
+        );
+        assert!(
+            views.codex.as_ref().unwrap().limit_week.is_none(),
+            "no Codex limit seen"
+        );
     }
 
     #[test]

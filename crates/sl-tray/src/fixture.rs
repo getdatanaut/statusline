@@ -11,8 +11,8 @@
 use crate::cache_ttl::CacheInfo;
 use crate::sessions::{Activity, OpenSession};
 use crate::snapshot::{
-    CurrentBlock, DayModel, LatestSession, LimitWindow, LimitsSnapshot, ModelUsage, SessionStats,
-    Snapshot, Snapshots, Totals,
+    CurrentBlock, DayModel, LatestSession, LimitWeek, LimitWindow, LimitsSnapshot, ModelUsage,
+    Range, RangedSessions, SessionStats, Snapshot, Snapshots, Totals,
 };
 use crate::stacks::StackView;
 use crate::sticky::Remembered;
@@ -291,6 +291,8 @@ fn snapshot(
         messages: sl_core::num::trunc_usize(cost * 3.0),
         first_seen_ms: NOW - (ago_min + 90) * MIN,
         last_activity_ms: NOW - ago_min * MIN,
+        // Most of a long session's cost lies further back than a range.
+        lifetime_cost: cost * scale * if ago_min > 60 { 6.0 } else { 1.0 },
     };
     snapshot.sessions = SessionStats {
         count: 214,
@@ -337,6 +339,46 @@ fn snapshot(
                 tokens: sl_core::num::trunc_u64(cost * 400_000.0),
             },
         ];
+    }
+    // Each range lists the same sessions, a smaller share the shorter it is.
+    let ranged = |range: Range, share: f64| {
+        let mut stats = snapshot.sessions.clone();
+        for session in stats.latest.iter_mut().chain(stats.top.iter_mut()) {
+            session.cost *= share;
+        }
+        RangedSessions { range, stats }
+    };
+    snapshot.ranged_sessions = crate::snapshot::DAY_RANGES
+        .iter()
+        .map(|days| ranged(Range::Days(*days), (f64::from(*days) / 30.0).min(1.0)))
+        .collect();
+    let weekly = rate_limits
+        .or(codex_limits)
+        .and_then(|limits| limits.seven_day)
+        .and_then(|window| window.resets_at_ms);
+    if let Some(resets_at_ms) = weekly {
+        let start_ms = resets_at_ms - crate::predictions::WEEKLY_WINDOW_MS;
+        let cost = snapshot
+            .history
+            .iter()
+            .rev()
+            .take(sl_core::num::trunc_usize(
+                ((NOW - start_ms) as f64 / 86_400_000.0).ceil(),
+            ))
+            .map(|day| day.cost)
+            .sum::<f64>();
+        snapshot.limit_week = Some(LimitWeek {
+            start_ms,
+            resets_at_ms,
+            cost,
+            models: vec![
+                ("claude-opus-5-5".into(), cost * 0.7),
+                ("claude-sonnet-5-5".into(), cost * 0.3),
+            ],
+        });
+        snapshot
+            .ranged_sessions
+            .push(ranged(Range::LimitWeek, 0.25));
     }
     snapshot.rate_limits = rate_limits;
     snapshot.codex_limits = codex_limits;
