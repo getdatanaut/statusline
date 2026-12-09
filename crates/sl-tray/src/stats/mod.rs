@@ -741,7 +741,7 @@ impl StatsView {
     }
 
     /// The range control as the model stands: the range shown selected, and
-    /// "Limit Week" only while there is one.
+    /// "Since Reset" only while there is one.
     fn show_range(&self) {
         let Some(control) = self.ivars().range.get() else {
             return;
