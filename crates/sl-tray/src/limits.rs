@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use sl_core::types::LimitsCapture;
+use sl_core::types::{LimitEvent, LimitsCapture};
 
 use crate::snapshot::{LimitWindow, LimitsSnapshot};
 
@@ -111,6 +111,9 @@ pub struct CodexLimits {
     state: Option<PathBuf>,
     /// Whether [`Self::state`] has been read yet.
     state_read: bool,
+    /// The weekly limits' history, which each new reading and early reset is
+    /// appended to; `None` keeps none.
+    history: Option<PathBuf>,
 }
 
 /// The weekly window's newest reading, and the early resets seen within it.
@@ -176,6 +179,33 @@ impl WeekSeen {
         }
     }
 
+    /// For the history, what `self` has that `before` had not: its reading,
+    /// when new to the window or moved, and the early resets since.
+    fn news(&self, before: Option<&Self>) -> Vec<LimitEvent> {
+        let event = |used, drop| LimitEvent {
+            source: "codex".to_owned(),
+            window: "seven_day".to_owned(),
+            resets_at_ms: self.resets_at_ms,
+            at_ms: self.last_at_ms,
+            used,
+            drop,
+        };
+        let same = before
+            .filter(|before| (before.resets_at_ms - self.resets_at_ms).abs() <= SAME_WINDOW_MS);
+        let mut news = Vec::new();
+        if same.is_none_or(|before| (before.last_used - self.last_used).abs() >= 0.5) {
+            news.push(event(Some(self.last_used), None));
+        }
+        let held = same.map_or(0, |before| before.drops.len());
+        news.extend(
+            self.drops
+                .iter()
+                .skip(held)
+                .map(|drop| event(None, Some(*drop))),
+        );
+        news
+    }
+
     fn forgiven(&self) -> f64 {
         self.drops
             .iter()
@@ -221,6 +251,7 @@ impl CodexLimits {
     /// `state` between runs.
     pub fn persisted(state: PathBuf) -> Self {
         Self {
+            history: Some(state.with_file_name(sl_core::paths::LIMITS_HISTORY_FILE)),
             state: Some(state),
             ..Self::default()
         }
@@ -235,10 +266,21 @@ impl CodexLimits {
                 self.state_read = true;
                 self.week = self.state.as_deref().and_then(sl_core::paths::read_json);
             }
+            let before = self.week.clone();
             if WeekSeen::see(&mut self.week, weekly, folded.captured_at_ms)
-                && let (Some(path), Some(week)) = (&self.state, &self.week)
+                && let Some(week) = &self.week
             {
-                sl_core::paths::write_json_atomic(path, week);
+                if let Some(path) = &self.state {
+                    sl_core::paths::write_json_atomic(path, week);
+                }
+                if let Some(path) = &self.history {
+                    let lines: Vec<String> = week
+                        .news(before.as_ref())
+                        .iter()
+                        .filter_map(LimitEvent::to_line)
+                        .collect();
+                    sl_core::paths::append_lines(path, &lines);
+                }
             }
             weekly.forgiven_percent = self
                 .week
@@ -589,6 +631,7 @@ mod tests {
 
     #[test]
     fn a_codex_reset_within_the_week_is_given_back_and_remembered() {
+        type Line = (i64, Option<f64>, Option<(f64, f64)>);
         let guard = tempfile::tempdir().unwrap();
         let dir = guard.path().to_path_buf();
         let state = dir.join("codex-limits.json");
@@ -620,6 +663,28 @@ mod tests {
         lines.push(token_count("2026-11-10T00:00:00.000Z", 50.0, 10_080));
         let path = rollout(&dir, "a.jsonl", &lines);
         assert_eq!(forgiven(&mut limits, &path), 30.0, "50% again");
+        // Each reading the tray saw move, and the reset when it fell.
+        let hour = |h: &str| {
+            sl_core::format::parse_iso8601_to_epoch_ms(&format!("2026-11-{h}:00:00.000Z")).unwrap()
+        };
+        let history: Vec<Line> =
+            std::fs::read_to_string(dir.join(sl_core::paths::LIMITS_HISTORY_FILE))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<LimitEvent>(line).unwrap())
+                .inspect(|event| assert_eq!(event.source, "codex"))
+                .map(|event| (event.at_ms, event.used, event.drop))
+                .collect();
+        assert_eq!(
+            history,
+            [
+                (hour("09T20"), Some(80.0), None),
+                (hour("09T21"), Some(50.0), None),
+                (hour("09T21"), None, Some((80.0, 50.0))),
+                (hour("09T23"), Some(55.0), None),
+                (hour("10T00"), Some(50.0), None),
+            ]
+        );
         // The next run of the tray still knows.
         assert_eq!(
             forgiven(&mut CodexLimits::persisted(state.clone()), &path),

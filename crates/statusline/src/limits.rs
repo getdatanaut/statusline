@@ -54,6 +54,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use sl_core::types::LimitEvent;
 
 /// Capture the payload's `rate_limits` into `<cache_dir>/limits.json`.
 ///
@@ -78,13 +79,59 @@ pub fn capture_rate_limits(cache_dir: &Path, raw: &str, now_ms: i64) {
     };
     let existing = sl_core::paths::read_json::<Value>(&cache_dir.join(sl_core::paths::LIMITS_FILE));
     let (merged, observed_ms, drops) = keep_newest(rate_limits, observed, existing.as_ref());
-    let forgiven = forgiven(&merged, existing.as_ref(), &drops);
+    let (forgiven, fell) = forgiven(&merged, existing.as_ref(), &drops, observed);
     let captured_at = existing
         .as_ref()
         .and_then(|capture| capture.get("captured_at_ms"))
         .and_then(Value::as_i64)
         .map_or(observed, |previous| previous.clamp(observed, now_ms));
     write_capture(cache_dir, &merged, &observed_ms, &forgiven, captured_at);
+    let mut events = readings(&merged, &observed_ms, existing.as_ref());
+    events.extend(fell);
+    let lines: Vec<String> = events.iter().filter_map(LimitEvent::to_line).collect();
+    sl_core::paths::append_lines(&cache_dir.join(sl_core::paths::LIMITS_HISTORY_FILE), &lines);
+}
+
+/// Whether the window `key` names is a weekly one, whose history is kept.
+fn is_weekly(key: &str) -> bool {
+    key.starts_with("seven_day")
+}
+
+/// For the history, each weekly window of `merged` whose reading is not what
+/// the `existing` capture held: a new window, or a percentage moved. A
+/// window the capture kept, its reading being newer, is unchanged.
+fn readings(
+    merged: &Value,
+    observed_ms: &Map<String, Value>,
+    existing: Option<&Value>,
+) -> Vec<LimitEvent> {
+    let Some(windows) = merged.as_object() else {
+        return Vec::new();
+    };
+    let old = existing
+        .and_then(|capture| capture.get("rate_limits"))
+        .and_then(Value::as_object);
+    windows
+        .iter()
+        .filter(|(key, _)| is_weekly(key))
+        .filter_map(|(key, window)| {
+            let resets_at_ms = window_reset(window)?;
+            let used = window_used(window)?;
+            let at_ms = observed_ms.get(key).and_then(Value::as_i64)?;
+            let same = old.and_then(|old| old.get(key)).is_some_and(|kept| {
+                window_reset(kept).is_some_and(|at| (at - resets_at_ms).abs() <= SAME_WINDOW_MS)
+                    && window_used(kept).is_some_and(|was| (was - used).abs() < 0.5)
+            });
+            (!same).then(|| LimitEvent {
+                source: "claude".to_owned(),
+                window: key.clone(),
+                resets_at_ms,
+                at_ms,
+                used: Some(used),
+                drop: None,
+            })
+        })
+        .collect()
 }
 
 /// When the payload's session last heard from the API: its transcript's last
@@ -280,11 +327,19 @@ fn keep_newest(
 /// The drops each window of `merged` has had: the `existing` capture's for
 /// the same window, and `drops` -- but not one from where an earlier one fell
 /// from, which is a reading from before that reset surfacing again, nor one to
-/// where an earlier one fell to, which is a stale reading winning again.
-fn forgiven(merged: &Value, existing: Option<&Value>, drops: &[Drop]) -> Map<String, Value> {
+/// where an earlier one fell to, which is a stale reading winning again. And
+/// for the history, each of `drops` taken, in a weekly window, as seen at
+/// `at_ms`.
+fn forgiven(
+    merged: &Value,
+    existing: Option<&Value>,
+    drops: &[Drop],
+    at_ms: i64,
+) -> (Map<String, Value>, Vec<LimitEvent>) {
     let mut out = Map::new();
+    let mut fell = Vec::new();
     let Some(windows) = merged.as_object() else {
-        return out;
+        return (out, fell);
     };
     for (key, window) in windows {
         let Some(reset) = window_reset(window) else {
@@ -310,6 +365,16 @@ fn forgiven(merged: &Value, existing: Option<&Value>, drops: &[Drop]) -> Map<Str
                 (before - drop.before).abs() < 0.5 || (after - drop.after).abs() < 0.5
             }) {
                 list.push((drop.before, drop.after));
+                if is_weekly(key) {
+                    fell.push(LimitEvent {
+                        source: "claude".to_owned(),
+                        window: key.clone(),
+                        resets_at_ms: reset,
+                        at_ms,
+                        used: None,
+                        drop: Some((drop.before, drop.after)),
+                    });
+                }
             }
         }
         if !list.is_empty() {
@@ -323,7 +388,7 @@ fn forgiven(merged: &Value, existing: Option<&Value>, drops: &[Drop]) -> Map<Str
             );
         }
     }
-    out
+    (out, fell)
 }
 
 /// Write the capture atomically -- the tray reads this file on its own
@@ -803,6 +868,63 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn history(dir: &Path) -> Vec<LimitEvent> {
+        std::fs::read_to_string(dir.join(sl_core::paths::LIMITS_HISTORY_FILE))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_weekly_history_holds_each_new_reading_and_each_reset_when_seen() {
+        let (dir_guard, dir) = temp_dir();
+        let at =
+            |name: &str, minutes: i64| transcript(&dir_guard, name, ANSWERED + minutes * MINUTE);
+        let reading = |minutes: i64, used: f64| LimitEvent {
+            source: "claude".to_owned(),
+            window: "seven_day".to_owned(),
+            resets_at_ms: 9_000_000,
+            at_ms: ANSWERED + minutes * MINUTE,
+            used: Some(used),
+            drop: None,
+        };
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 0), 40.0, 1_000, 99.0, 9_000),
+            ANSWERED + MINUTE,
+        );
+        // The five-hour window moves; the week does not: nothing to keep.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 2), 45.0, 1_000, 99.0, 9_000),
+            ANSWERED + 2 * MINUTE,
+        );
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("a.jsonl", 5), 46.0, 1_000, 73.0, 9_000),
+            ANSWERED + 6 * MINUTE,
+        );
+        // A session idle since before the reset loses to the newer reading.
+        capture_rate_limits(
+            &dir,
+            &from_session(&at("idle.jsonl", -30), 35.0, 1_000, 99.0, 9_000),
+            ANSWERED + 7 * MINUTE,
+        );
+        assert_eq!(
+            history(&dir),
+            [
+                reading(0, 99.0),
+                reading(5, 73.0),
+                LimitEvent {
+                    used: None,
+                    drop: Some((99.0, 73.0)),
+                    ..reading(5, 0.0)
+                },
+            ]
+        );
     }
 
     #[test]

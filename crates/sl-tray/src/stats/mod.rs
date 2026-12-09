@@ -1052,21 +1052,32 @@ impl Paint {
         }
 
         // Each weekly reset in view: a dotted line through the plot where in
-        // its day it fell, the week it starts to its right.
+        // its day it fell, the week it starts to its right. An early reset:
+        // a solid one, in orange, saying what it gave back.
         let faint = NSColor::tertiaryLabelColor();
+        let orange = NSColor::systemOrangeColor();
         for mark in &model.resets {
             let x = (plot.origin.x + band * (mark.column as f64 + mark.fraction)).round();
-            faint.setFill();
-            let mut y = plot.origin.y + 16.0;
-            while y < plot.origin.y + plot.size.height {
-                NSBezierPath::fillRect(rect(x, y, 1.0, 3.0));
-                y += 6.0;
-            }
+            let top = plot.origin.y + 16.0;
+            let bottom = plot.origin.y + plot.size.height;
+            let label = if mark.early.is_some() {
+                orange.colorWithAlphaComponent(0.7).setFill();
+                NSBezierPath::fillRect(rect(x, top, 1.0, bottom - top));
+                &orange
+            } else {
+                faint.setFill();
+                let mut y = top;
+                while y < bottom {
+                    NSBezierPath::fillRect(rect(x, y, 1.0, 3.0));
+                    y += 6.0;
+                }
+                &NSColor::secondaryLabelColor()
+            };
             draw_text(
-                "reset",
+                mark.early.as_deref().unwrap_or("reset"),
                 rect(x - 30.0, plot.origin.y, 60.0, 14.0),
                 &axis,
-                &NSColor::secondaryLabelColor(),
+                label,
                 Align::Center,
             );
         }

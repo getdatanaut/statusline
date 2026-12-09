@@ -11,8 +11,8 @@
 use crate::cache_ttl::CacheInfo;
 use crate::sessions::{Activity, OpenSession};
 use crate::snapshot::{
-    CurrentBlock, DayModel, LatestSession, LimitWeek, LimitWindow, LimitsSnapshot, ModelUsage,
-    Range, RangedSessions, SessionStats, Snapshot, Snapshots, Totals,
+    CurrentBlock, DayModel, EarlyReset, LatestSession, LimitWeek, LimitWindow, LimitsSnapshot,
+    ModelUsage, Range, RangedSessions, SessionStats, Snapshot, Snapshots, Totals,
 };
 use crate::stacks::StackView;
 use crate::sticky::Remembered;
@@ -375,6 +375,13 @@ fn snapshot(
                 ("claude-opus-5-5".into(), cost * 0.7),
                 ("claude-sonnet-5-5".into(), cost * 0.3),
             ],
+            resets: crate::snapshot::reset_times(&[], start_ms, NOW),
+            // An early reset the week before: 81% given back to 40%.
+            early: vec![EarlyReset {
+                at_ms: start_ms - 3 * 86_400_000 + 5 * 3_600_000,
+                before: 81.0,
+                after: 40.0,
+            }],
         });
         snapshot
             .ranged_sessions

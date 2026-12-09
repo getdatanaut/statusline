@@ -128,6 +128,37 @@ pub struct LimitsCapture {
     pub forgiven: std::collections::HashMap<String, Forgiven>,
 }
 
+/// One line of the weekly limits' history (`limits-history.jsonl`): a window's
+/// reading, when it changed, or an early reset seen in it.
+///
+/// Kept so what `limits.json` forgets at each reset -- when the last window
+/// reset, what fell when -- can still be drawn weeks later. Appended by
+/// processes that may write the same event twice; readers take it once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LimitEvent {
+    /// Whose limit: `claude` or `codex`.
+    pub source: String,
+    /// The window's name, as the capture has it: `seven_day`.
+    pub window: String,
+    /// When the window resets, epoch ms.
+    pub resets_at_ms: i64,
+    /// When this was seen: the reading's own time.
+    pub at_ms: i64,
+    /// Percent used, for a reading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used: Option<f64>,
+    /// `(before, after)`, for an early reset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop: Option<(f64, f64)>,
+}
+
+impl LimitEvent {
+    /// As a line of the history.
+    pub fn to_line(&self) -> Option<String> {
+        serde_json::to_string(self).ok()
+    }
+}
+
 /// The early resets one window has had: each a drop in its percentage,
 /// `(before, after)`, as `statusline::limits` saw them.
 #[derive(Debug, Clone, Default, Deserialize)]

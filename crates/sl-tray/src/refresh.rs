@@ -13,7 +13,9 @@ use sl_usage::{PricingMap, Source};
 use crate::forecast::{self, WeeklyForecast};
 use crate::limits::CodexLimits;
 use crate::predictions;
-use crate::snapshot::{Snapshots, build_snapshots, now_ms};
+use crate::snapshot::{
+    Snapshots, attach_limit_history, build_snapshots, now_ms, read_limit_history,
+};
 
 /// The most time between two refreshes. Events say when a transcript changed;
 /// this is for what they cannot say -- the day turning, a session block
@@ -142,6 +144,11 @@ pub fn load_and_build(stores: &mut Stores, pricing: &PricingMap, rebuild: bool) 
         stores.codex.as_ref(),
         capture.as_ref(),
         codex_limits,
+        now,
+    );
+    attach_limit_history(
+        &mut snapshots,
+        &read_limit_history(&sl_core::paths::limits_history_path()),
         now,
     );
     // Claude Code's weekly meter shows on the Claude Code and All views.
