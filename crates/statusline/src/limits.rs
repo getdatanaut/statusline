@@ -23,10 +23,14 @@
 //! last API response, so an idle session's old reading would otherwise
 //! replace a fresh one whenever its line re-renders. A reading is therefore
 //! dated by when its session last heard from the API, not by when its line
-//! rendered: Claude Code appends each response to the session's transcript, so
-//! the transcript's last write is that time. A window already in the file
-//! survives a write that is older: one that resets earlier, or the same window
-//! read before the one held.
+//! rendered: Claude Code appends each response to the session's transcript,
+//! dated, so the transcript's last response line is that time. Not the file's
+//! last write: an idle session appends lines of its own bookkeeping too
+//! (`session-owner`, `api-request-route`, ...), with no API call behind them,
+//! and dated by those a reading from days ago passed for new. A session whose
+//! transcript holds no response to date its reading by is not captured at
+//! all. A window already in the file survives a write that is older: one that
+//! resets earlier, or the same window read before the one held.
 //!
 //! Not "the same window with less used": use can fall within a window, when
 //! Anthropic resets a user's limits early and keeps the reset time, and the
@@ -43,10 +47,11 @@
 //! give the points back. A reading from before the reset can still surface
 //! once more, from a session idle since then that wakes, and fall again at
 //! that session's next response: a drop from where an earlier one fell from is
-//! that, not a second reset, and is not counted twice.
+//! that, not a second reset, and is not counted twice. So is a drop to where an
+//! earlier one fell to: a session's stale reading winning again.
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use serde_json::{Map, Value};
 
@@ -68,8 +73,10 @@ pub fn capture_rate_limits(cache_dir: &Path, raw: &str, now_ms: i64) {
     let Some(rate_limits) = payload.get("rate_limits").filter(|value| !value.is_null()) else {
         return;
     };
+    let Some(observed) = observed_at(&payload, now_ms) else {
+        return;
+    };
     let existing = sl_core::paths::read_json::<Value>(&cache_dir.join(sl_core::paths::LIMITS_FILE));
-    let observed = observed_at(&payload, now_ms);
     let (merged, observed_ms, drops) = keep_newest(rate_limits, observed, existing.as_ref());
     let forgiven = forgiven(&merged, existing.as_ref(), &drops);
     let captured_at = existing
@@ -81,17 +88,97 @@ pub fn capture_rate_limits(cache_dir: &Path, raw: &str, now_ms: i64) {
 }
 
 /// When the payload's session last heard from the API: its transcript's last
-/// write, no later than now. `now_ms` for a payload that names no
+/// response, no later than now. `now_ms` for a payload that names no
 /// transcript it can read, as nothing then says the reading is any older.
-fn observed_at(payload: &Value, now_ms: i64) -> i64 {
-    payload
+/// `None` for one whose transcript has no response to date it by: a reading
+/// that cannot be dated is not captured, since dated by anything else -- the
+/// transcript's last write, say -- an old one passes for new.
+fn observed_at(payload: &Value, now_ms: i64) -> Option<i64> {
+    let Some(path) = payload
         .get("transcript_path")
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty())
-        .and_then(|path| std::fs::metadata(path).ok()?.modified().ok())
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .and_then(|since| i64::try_from(since.as_millis()).ok())
-        .map_or(now_ms, |ms| ms.min(now_ms))
+    else {
+        return Some(now_ms);
+    };
+    match last_response_ms(Path::new(path)) {
+        Ok(heard) => heard.map(|ms| ms.min(now_ms)),
+        Err(_) => Some(now_ms),
+    }
+}
+
+/// How much of a transcript is read at a time, from its end back, looking for
+/// its last response.
+const BLOCK_BYTES: u64 = 256 * 1024;
+
+/// How far back from a transcript's end its last response is looked for: a
+/// session whose last response is further back than this has not been heard
+/// from in a long while, and the status line renders on every turn, so the
+/// rest of a transcript of hundreds of MB is never read.
+const BACK_BYTES: u64 = 32 * BLOCK_BYTES;
+
+/// When the transcript at `path` last recorded an API response: its last
+/// `assistant` line's `timestamp`. A synthetic one (an interruption, a
+/// local error) heard nothing from the API and is passed over. `Ok(None)` for
+/// a transcript with none in its last [`BACK_BYTES`]; an error for one that
+/// cannot be read.
+fn last_response_ms(path: &Path) -> std::io::Result<Option<i64>> {
+    last_response_within(path, BACK_BYTES)
+}
+
+/// [`last_response_ms`], looking no further back than `back` bytes: read a
+/// block at a time from the end, each block searched once, and the line it
+/// starts in the middle of carried over to be finished by the block before.
+/// A line is carried whole however long it is -- a response with a large
+/// tool input runs past a block -- since passing over it would find an older
+/// response instead; `back` bounds it.
+fn last_response_within(path: &Path, back: u64) -> std::io::Result<Option<i64>> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let floor = size.saturating_sub(back);
+    let mut end = size;
+    let mut carry: Vec<u8> = Vec::new();
+    while end > floor {
+        let from = end.saturating_sub(BLOCK_BYTES).max(floor);
+        file.seek(SeekFrom::Start(from))?;
+        let mut block = Vec::new();
+        file.by_ref().take(end - from).read_to_end(&mut block)?;
+        block.extend_from_slice(&carry);
+        // The first line is cut short, unless the block starts the file or
+        // the cut fell on a line's end.
+        let start = if from == 0 {
+            0
+        } else {
+            block
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(block.len(), |at| at + 1)
+        };
+        if let Some(at) = last_response_in(&block[start..]) {
+            return Ok(Some(at));
+        }
+        block.truncate(start);
+        carry = block;
+        end = from;
+    }
+    Ok(None)
+}
+
+/// The last API response among whole JSONL `lines`: see [`last_response_ms`].
+fn last_response_in(lines: &[u8]) -> Option<i64> {
+    lines
+        .split(|byte| *byte == b'\n')
+        .rev()
+        // Only lines that can be a response are parsed.
+        .filter(|line| line.windows(11).any(|w| w == b"\"assistant\""))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|line| line.get("type").and_then(Value::as_str) == Some("assistant"))
+        .filter(|line| {
+            line.pointer("/message/model").and_then(Value::as_str) != Some("<synthetic>")
+        })
+        .find_map(|line| {
+            sl_core::format::parse_iso8601_to_epoch_ms(line.get("timestamp")?.as_str()?)
+        })
 }
 
 /// Two `resets_at` this close are the same window: an ISO form can differ in
@@ -192,7 +279,8 @@ fn keep_newest(
 
 /// The drops each window of `merged` has had: the `existing` capture's for
 /// the same window, and `drops` -- but not one from where an earlier one fell
-/// from, which is a reading from before that reset surfacing again.
+/// from, which is a reading from before that reset surfacing again, nor one to
+/// where an earlier one fell to, which is a stale reading winning again.
 fn forgiven(merged: &Value, existing: Option<&Value>, drops: &[Drop]) -> Map<String, Value> {
     let mut out = Map::new();
     let Some(windows) = merged.as_object() else {
@@ -218,10 +306,9 @@ fn forgiven(merged: &Value, existing: Option<&Value>, drops: &[Drop]) -> Map<Str
             .filter_map(|drop| Some((drop.get(0)?.as_f64()?, drop.get(1)?.as_f64()?)))
             .collect();
         for drop in drops.iter().filter(|drop| drop.key == *key) {
-            if !list
-                .iter()
-                .any(|(before, _)| (before - drop.before).abs() < 0.5)
-            {
+            if !list.iter().any(|(before, after)| {
+                (before - drop.before).abs() < 0.5 || (after - drop.after).abs() < 0.5
+            }) {
                 list.push((drop.before, drop.after));
             }
         }
@@ -366,10 +453,40 @@ mod tests {
         )
     }
 
-    /// A transcript at `<guard>/<name>`, last written at `at_ms`.
-    fn transcript(guard: &tempfile::TempDir, name: &str, at_ms: i64) -> PathBuf {
+    /// `at_ms` as Claude Code writes a transcript line's `timestamp`.
+    fn iso(at_ms: i64) -> String {
+        let (days, ms) = (at_ms.div_euclid(86_400_000), at_ms.rem_euclid(86_400_000));
+        // Howard Hinnant's `civil_from_days`.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        let (h, m, s, frac) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+        format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}.{frac:03}Z")
+    }
+
+    /// An API response's transcript line, answered at `at_ms`.
+    fn response(at_ms: i64) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"model":"claude-opus-5-5"}}}}"#,
+            iso(at_ms)
+        )
+    }
+
+    /// A transcript at `<guard>/<name>` of `lines`, last written at `at_ms`.
+    fn transcript_of(
+        guard: &tempfile::TempDir,
+        name: &str,
+        lines: &[String],
+        at_ms: i64,
+    ) -> PathBuf {
         let path = guard.path().join(name);
-        fs::write(&path, "{}\n").unwrap();
+        fs::write(&path, lines.join("\n") + "\n").unwrap();
         let at =
             std::time::UNIX_EPOCH + std::time::Duration::from_millis(u64::try_from(at_ms).unwrap());
         fs::File::options()
@@ -379,6 +496,12 @@ mod tests {
             .set_modified(at)
             .unwrap();
         path
+    }
+
+    /// A transcript at `<guard>/<name>` whose last response, and last write,
+    /// was at `at_ms`.
+    fn transcript(guard: &tempfile::TempDir, name: &str, at_ms: i64) -> PathBuf {
+        transcript_of(guard, name, &[response(at_ms)], at_ms)
     }
 
     /// [`payload`], from the session whose transcript is `path`.
@@ -419,6 +542,221 @@ mod tests {
             (63.0, 35.0),
             "a reading observed earlier is older"
         );
+    }
+
+    #[test]
+    fn the_iso_helper_writes_what_the_reader_reads() {
+        for at in [0, ANSWERED, 1_796_826_103_521, 951_782_400_000] {
+            assert_eq!(
+                sl_core::format::parse_iso8601_to_epoch_ms(&iso(at)),
+                Some(at)
+            );
+        }
+    }
+
+    #[test]
+    fn a_reading_is_dated_by_its_sessions_last_response_not_its_last_write() {
+        // Seen live: idle sessions append their own bookkeeping, no API call
+        // behind it, and a session last answered just after the weekly reset
+        // passed its 2% off as newer than an active session's 13%, again and
+        // again, each time a drop.
+        let (dir_guard, dir) = temp_dir();
+        let active = transcript(&dir_guard, "active.jsonl", ANSWERED);
+        capture_rate_limits(
+            &dir,
+            &from_session(&active, 30.0, 1_000, 13.0, 9_000),
+            ANSWERED + MINUTE,
+        );
+        let idle = transcript_of(
+            &dir_guard,
+            "idle.jsonl",
+            &[
+                response(ANSWERED - 600 * MINUTE),
+                r#"{"type":"session-owner","sessionId":"x"}"#.to_owned(),
+                r#"{"type":"api-request-route","sessionId":"x"}"#.to_owned(),
+            ],
+            ANSWERED + 2 * MINUTE,
+        );
+        capture_rate_limits(
+            &dir,
+            &from_session(&idle, 1.0, 1_000, 2.0, 9_000),
+            ANSWERED + 3 * MINUTE,
+        );
+        assert_eq!(
+            used(&dir),
+            (30.0, 13.0),
+            "the idle session's reading is older"
+        );
+        assert!(forgiven_drops(&dir, "seven_day").is_empty());
+    }
+
+    #[test]
+    fn a_synthetic_response_heard_nothing_from_the_api() {
+        let (dir_guard, dir) = temp_dir();
+        let active = transcript(&dir_guard, "active.jsonl", ANSWERED);
+        capture_rate_limits(
+            &dir,
+            &from_session(&active, 30.0, 1_000, 13.0, 9_000),
+            ANSWERED + MINUTE,
+        );
+        let interrupted = transcript_of(
+            &dir_guard,
+            "interrupted.jsonl",
+            &[
+                response(ANSWERED - 600 * MINUTE),
+                format!(
+                    r#"{{"type":"assistant","timestamp":"{}","message":{{"model":"<synthetic>"}}}}"#,
+                    iso(ANSWERED + 2 * MINUTE)
+                ),
+            ],
+            ANSWERED + 2 * MINUTE,
+        );
+        capture_rate_limits(
+            &dir,
+            &from_session(&interrupted, 1.0, 1_000, 2.0, 9_000),
+            ANSWERED + 3 * MINUTE,
+        );
+        assert_eq!(used(&dir), (30.0, 13.0));
+    }
+
+    #[test]
+    fn a_response_further_back_than_a_block_is_still_found() {
+        let (dir_guard, _dir) = temp_dir();
+        let big = "x".repeat(usize::try_from(BLOCK_BYTES).unwrap() + 10);
+        let path = transcript_of(
+            &dir_guard,
+            "big.jsonl",
+            &[
+                response(ANSWERED - 600 * MINUTE),
+                format!(r#"{{"type":"user","content":"{big}"}}"#),
+            ],
+            ANSWERED,
+        );
+        assert_eq!(
+            last_response_ms(&path).unwrap(),
+            Some(ANSWERED - 600 * MINUTE)
+        );
+        // And within the tail, the last of several.
+        let path = transcript_of(
+            &dir_guard,
+            "several.jsonl",
+            &[
+                format!(r#"{{"type":"user","content":"{big}"}}"#),
+                response(ANSWERED - 2 * MINUTE),
+                response(ANSWERED - MINUTE),
+                r#"{"type":"user","content":"says \"assistant\""}"#.to_owned(),
+            ],
+            ANSWERED,
+        );
+        assert_eq!(last_response_ms(&path).unwrap(), Some(ANSWERED - MINUTE));
+    }
+
+    #[test]
+    fn a_response_longer_than_a_block_is_found_across_blocks() {
+        let (dir_guard, _dir) = temp_dir();
+        let block = usize::try_from(BLOCK_BYTES).unwrap();
+        // A response carrying a large tool input, split over three blocks,
+        // after an older one that a dropped line would find instead.
+        let long = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"model":"claude-opus-5-5","content":"{}"}}}}"#,
+            iso(ANSWERED - MINUTE),
+            "x".repeat(2 * block)
+        );
+        let path = transcript_of(
+            &dir_guard,
+            "long.jsonl",
+            &[
+                response(ANSWERED - 600 * MINUTE),
+                long,
+                format!(r#"{{"type":"user","content":"{}"}}"#, "y".repeat(block / 2)),
+            ],
+            ANSWERED,
+        );
+        assert_eq!(last_response_ms(&path).unwrap(), Some(ANSWERED - MINUTE));
+    }
+
+    #[test]
+    fn a_response_further_back_than_the_limit_is_not_looked_for() {
+        let (dir_guard, _dir) = temp_dir();
+        let block = usize::try_from(BLOCK_BYTES).unwrap();
+        let filler = format!(r#"{{"type":"user","content":"{}"}}"#, "y".repeat(block));
+        let path = transcript_of(
+            &dir_guard,
+            "far.jsonl",
+            &[response(ANSWERED - 600 * MINUTE), filler.clone(), filler],
+            ANSWERED,
+        );
+        assert_eq!(
+            last_response_within(&path, 2 * BLOCK_BYTES).unwrap(),
+            None,
+            "the response is past two blocks back"
+        );
+        assert_eq!(
+            last_response_within(&path, 3 * BLOCK_BYTES).unwrap(),
+            Some(ANSWERED - 600 * MINUTE)
+        );
+    }
+
+    #[test]
+    fn a_reading_with_no_response_to_date_it_by_is_not_captured() {
+        let (dir_guard, dir) = temp_dir();
+        let active = transcript(&dir_guard, "active.jsonl", ANSWERED);
+        capture_rate_limits(
+            &dir,
+            &from_session(&active, 30.0, 1_000, 13.0, 9_000),
+            ANSWERED + MINUTE,
+        );
+        let before = read_file(&dir).unwrap();
+        // Written to just now, by bookkeeping and a synthetic line, never
+        // answered by the API.
+        let unanswered = transcript_of(
+            &dir_guard,
+            "unanswered.jsonl",
+            &[
+                r#"{"type":"session-owner"}"#.to_owned(),
+                format!(
+                    r#"{{"type":"assistant","timestamp":"{}","message":{{"model":"<synthetic>"}}}}"#,
+                    iso(ANSWERED + 2 * MINUTE)
+                ),
+            ],
+            ANSWERED + 2 * MINUTE,
+        );
+        assert_eq!(last_response_ms(&unanswered).unwrap(), None);
+        capture_rate_limits(
+            &dir,
+            &from_session(&unanswered, 1.0, 1_000, 2.0, 9_000),
+            ANSWERED + 3 * MINUTE,
+        );
+        assert_eq!(read_file(&dir).unwrap(), before, "the capture is untouched");
+        // Nor is a first capture made from one.
+        let (_fresh_guard, fresh) = temp_dir();
+        capture_rate_limits(
+            &fresh,
+            &from_session(&unanswered, 1.0, 1_000, 2.0, 9_000),
+            ANSWERED + 3 * MINUTE,
+        );
+        assert!(read_file(&fresh).is_none());
+    }
+
+    #[test]
+    fn a_stale_reading_winning_again_is_not_another_reset() {
+        let (dir_guard, dir) = temp_dir();
+        let at =
+            |name: &str, minutes: i64| transcript(&dir_guard, name, ANSWERED + minutes * MINUTE);
+        // Use climbs in one session; another, somehow newer each time, says 2%.
+        for (minutes, week) in [(0, 9.0), (2, 10.0), (4, 11.0)] {
+            capture_rate_limits(
+                &dir,
+                &from_session(&at("a.jsonl", minutes), 40.0, 1_000, week, 9_000),
+                ANSWERED + (minutes + 1) * MINUTE,
+            );
+            capture_rate_limits(
+                &dir,
+                &from_session(&at("b.jsonl", minutes + 1), 40.0, 1_000, 2.0, 9_000),
+                ANSWERED + (minutes + 2) * MINUTE,
+            );
+        }
+        assert_eq!(forgiven_drops(&dir, "seven_day"), [(9.0, 2.0)]);
     }
 
     #[test]
