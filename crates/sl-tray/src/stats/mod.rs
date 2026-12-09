@@ -25,9 +25,10 @@ use objc2_app_kit::{
 use objc2_foundation::{MainThreadMarker, NSCopying, NSPoint, NSRect, NSSize, NSString};
 use sl_macos::canvas::{Canvas, CanvasBehavior};
 
+use crate::snapshot::Range;
 use crate::snapshot::{Snapshot, now_ms};
 use crate::view_prefs::{self, Provider};
-use model::{Bar, DEFAULT_RANGE, RANGES, Series, StatsModel, Tab};
+use model::{Bar, DEFAULT_RANGE, RANGES, Series, StatsModel, Tab, range_label};
 
 const RANGE_ITEM: &str = "range";
 /// The provider control: only while Codex is installed.
@@ -322,6 +323,23 @@ impl StatsWindow {
     }
 }
 
+/// How a range is kept in user defaults: its days, or 1 for the limit week
+/// (no range is a day long).
+fn stored_range(range: Range) -> isize {
+    match range {
+        Range::Days(days) => isize::try_from(days).unwrap_or(isize::MAX),
+        Range::LimitWeek => 1,
+    }
+}
+
+/// The range kept as `stored`, or the default for none or one not offered.
+fn range_of_stored(stored: isize) -> Range {
+    RANGES
+        .into_iter()
+        .find(|range| stored_range(*range) == stored)
+        .unwrap_or(DEFAULT_RANGE)
+}
+
 /// Where everything goes, for one width. Top-down: the view is flipped.
 #[derive(Debug, Clone, Default)]
 struct Layout {
@@ -471,7 +489,9 @@ pub(crate) struct Ivars {
     snapshot: RefCell<Snapshot>,
     model: RefCell<StatsModel>,
     layout: RefCell<Layout>,
-    days: Cell<u32>,
+    /// The range picked, which the model may stand in for (see
+    /// [`StatsModel::range`]).
+    chosen: Cell<Range>,
     tab: Cell<Tab>,
     /// The chart column under the pointer.
     hover: Cell<Option<usize>>,
@@ -567,15 +587,13 @@ impl StatsView {
     }
 
     fn range_changed(&self, sender: &AnyObject) {
-        let days = RANGES
+        let range = RANGES
             .get(usize::try_from(sl_macos::action::selected_segment(sender)).unwrap_or(0))
             .copied()
             .unwrap_or(DEFAULT_RANGE);
-        self.ivars().days.set(days);
-        crate::view_prefs::defaults().setInteger_forKey(
-            isize::try_from(days).unwrap_or(isize::MAX),
-            &NSString::from_str(RANGE_DEFAULT),
-        );
+        self.ivars().chosen.set(range);
+        crate::view_prefs::defaults()
+            .setInteger_forKey(stored_range(range), &NSString::from_str(RANGE_DEFAULT));
         self.ivars().hover.set(None);
         self.rebuild(now_ms());
     }
@@ -614,19 +632,13 @@ impl StatsView {
 
     fn new(mtm: MainThreadMarker, snapshot: &Snapshot) -> Self {
         let defaults = crate::view_prefs::defaults();
-        let stored =
-            u32::try_from(defaults.integerForKey(&NSString::from_str(RANGE_DEFAULT))).unwrap_or(0);
-        let days = if RANGES.contains(&stored) {
-            stored
-        } else {
-            DEFAULT_RANGE
-        };
+        let chosen = range_of_stored(defaults.integerForKey(&NSString::from_str(RANGE_DEFAULT)));
         let tab = if defaults.integerForKey(&NSString::from_str(TAB_DEFAULT)) == 1 {
             Tab::Top
         } else {
             Tab::Latest
         };
-        let model = StatsModel::build(snapshot, days, tab, now_ms());
+        let model = StatsModel::build(snapshot, chosen, tab, now_ms());
         let this = Self(Canvas::new(
             mtm,
             rect(0.0, 0.0, 900.0, 800.0),
@@ -634,7 +646,7 @@ impl StatsView {
                 snapshot: RefCell::new(snapshot.clone()),
                 model: RefCell::new(model),
                 layout: RefCell::new(Layout::default()),
-                days: Cell::new(days),
+                chosen: Cell::new(chosen),
                 tab: Cell::new(tab),
                 hover: Cell::new(None),
                 range: OnceCell::new(),
@@ -643,7 +655,7 @@ impl StatsView {
             },
         ));
 
-        let labels: Vec<String> = RANGES.iter().map(|days| format!("{days} Days")).collect();
+        let labels: Vec<String> = RANGES.iter().copied().map(range_label).collect();
         let range = sl_macos::controls::segmented(
             mtm,
             &labels.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -654,11 +666,8 @@ impl StatsView {
                 view.range_changed(sender);
             }
         });
-        range.setSelectedSegment(
-            isize::try_from(RANGES.iter().position(|d| *d == days).unwrap_or(1))
-                .unwrap_or(isize::MAX),
-        );
         this.ivars().range.set(range).ok();
+        this.show_range();
 
         let tabs = sl_macos::controls::segmented(mtm, &["Latest", "Most Expensive"]);
         let weak = this.weak();
@@ -692,8 +701,8 @@ impl StatsView {
         let ivars = self.ivars();
         let model = ivars.model.borrow();
         format!(
-            "stats {}d {:?} columns={} width={:.0} hover={:?}",
-            ivars.days.get(),
+            "stats {:?} {:?} columns={} width={:.0} hover={:?}",
+            ivars.model.borrow().range,
             ivars.tab.get(),
             model.columns.len(),
             self.frame().size.width,
@@ -714,19 +723,36 @@ impl StatsView {
         let ivars = self.ivars();
         let model = StatsModel::build(
             &ivars.snapshot.borrow(),
-            ivars.days.get(),
+            ivars.chosen.get(),
             ivars.tab.get(),
             now,
         );
         if *ivars.model.borrow() == model {
             return;
         }
+
         if ivars.hover.get().is_some_and(|i| i >= model.columns.len()) {
             ivars.hover.set(None);
         }
         *ivars.model.borrow_mut() = model;
+        self.show_range();
         self.relayout();
         self.setNeedsDisplay(true);
+    }
+
+    /// The range control as the model stands: the range shown selected, and
+    /// "Limit Week" only while there is one.
+    fn show_range(&self) {
+        let Some(control) = self.ivars().range.get() else {
+            return;
+        };
+        let model = self.ivars().model.borrow();
+        let index = |range: Range| {
+            isize::try_from(RANGES.iter().position(|r| *r == range).unwrap_or(0))
+                .unwrap_or(isize::MAX)
+        };
+        control.setEnabled_forSegment(model.has_limit_week, index(Range::LimitWeek));
+        control.setSelectedSegment(index(model.range));
     }
 
     /// Fit the view to its scroll view's width and the model's height, and
@@ -822,7 +848,7 @@ impl StatsView {
         }
 
         let list_titles = [
-            ("Cost by model", format!("last {} days", model.days)),
+            ("Cost by model", model.range_note.clone()),
             ("Tokens by kind", "all time".to_owned()),
         ];
         for (i, bars) in [&model.by_model, &model.by_kind].into_iter().enumerate() {
@@ -853,7 +879,7 @@ impl StatsView {
         )) {
             heading(
                 "Sessions",
-                None,
+                Some(&model.range_note),
                 layout.sessions_heading,
                 layout.sessions.size.width,
             );
@@ -1023,6 +1049,26 @@ impl Paint {
                     Align::Center,
                 );
             }
+        }
+
+        // Each weekly reset in view: a dotted line through the plot where in
+        // its day it fell, the week it starts to its right.
+        let faint = NSColor::tertiaryLabelColor();
+        for mark in &model.resets {
+            let x = (plot.origin.x + band * (mark.column as f64 + mark.fraction)).round();
+            faint.setFill();
+            let mut y = plot.origin.y + 16.0;
+            while y < plot.origin.y + plot.size.height {
+                NSBezierPath::fillRect(rect(x, y, 1.0, 3.0));
+                y += 6.0;
+            }
+            draw_text(
+                "reset",
+                rect(x - 30.0, plot.origin.y, 60.0, 14.0),
+                &axis,
+                &NSColor::secondaryLabelColor(),
+                Align::Center,
+            );
         }
 
         if let Some(i) = hover.filter(|i| *i < count) {
@@ -1230,6 +1276,18 @@ impl Paint {
                 optional: false,
             },
             Col {
+                title: "Share",
+                width: 46.0,
+                right: true,
+                optional: true,
+            },
+            Col {
+                title: "All Time",
+                width: 84.0,
+                right: true,
+                optional: true,
+            },
+            Col {
                 title: "Tokens",
                 width: 70.0,
                 right: true,
@@ -1256,6 +1314,8 @@ impl Paint {
                     s.project.as_str(),
                     s.session.as_str(),
                     s.cost.as_str(),
+                    s.share.as_str(),
+                    s.lifetime.as_str(),
                     s.tokens.as_str(),
                     s.messages.as_str(),
                     s.last_active.as_str(),
@@ -1269,19 +1329,26 @@ impl Paint {
             &columns,
             &rows,
             "No sessions yet",
-            |row, column, cell| {
+            |row, column, cell| match column {
                 // The session id is an id, not prose: monospaced and quieter.
-                (column == 1)
-                    .then(|| {
-                        draw_text(
-                            rows[row][1],
-                            cell,
-                            &mono(11.0),
-                            &NSColor::secondaryLabelColor(),
-                            Align::Left,
-                        )
-                    })
-                    .is_some()
+                1 => draw_text(
+                    rows[row][1],
+                    cell,
+                    &mono(11.0),
+                    &NSColor::secondaryLabelColor(),
+                    Align::Left,
+                )
+                .is_some(),
+                // Share and all time are beside the point, the range's cost.
+                3 | 4 => draw_text(
+                    rows[row][column],
+                    cell,
+                    &digits(12.0, Weight::Regular),
+                    &NSColor::secondaryLabelColor(),
+                    Align::Right,
+                )
+                .is_some(),
+                _ => false,
             },
         );
     }
@@ -1683,7 +1750,7 @@ mod tests {
     fn model(columns: usize) -> StatsModel {
         let mut snapshot = Snapshot::empty(0);
         snapshot.history.truncate(columns);
-        StatsModel::build(&snapshot, 90, Tab::Latest, 0)
+        StatsModel::build(&snapshot, Range::Days(90), Tab::Latest, 0)
     }
 
     #[test]

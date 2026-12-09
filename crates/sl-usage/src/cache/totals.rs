@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::aggregate::{ModelAggregate, UNKNOWN_MODEL};
-use super::store::{BlockEntry, RefreshStats, Store};
+use super::store::{BlockEntry, Bucket, RefreshStats, State, Store};
 use super::{RefreshMode, Source, default_store_dir};
 use crate::aggregate::{BLOCK_DURATION_MS, SessionSummary, floor_to_hour};
 use crate::pricing::PricingMap;
@@ -266,66 +266,68 @@ impl UsageTotals {
     /// [`crate::session_summaries`].
     pub fn session_summaries(&self) -> Vec<SessionSummary> {
         let state = &self.store.state;
-        // The buckets are ordered by group, so each group's are contiguous.
-        let mut by_group: BTreeMap<i64, Vec<(i64, &super::store::Bucket)>> = BTreeMap::new();
+        summarize(
+            state,
+            state
+                .buckets
+                .iter()
+                .map(|(key, bucket)| (key.group, key.model, bucket)),
+        )
+    }
+
+    /// [`session_summaries`](Self::session_summaries) of only what was used
+    /// on `first_day` (`YYYY-MM-DD`, local) or after: each session's share of
+    /// a range of days.
+    pub fn session_summaries_from_day(&self, first_day: &str) -> Vec<SessionSummary> {
+        let state = &self.store.state;
+        summarize(
+            state,
+            state
+                .buckets
+                .iter()
+                .filter(|(key, _)| key.day.as_str() >= first_day)
+                .map(|(key, bucket)| (key.group, key.model, bucket)),
+        )
+    }
+
+    /// What was used since `since_ms`, on the clock: per session, and per
+    /// model. For a window that starts mid-day, as a weekly limit's does.
+    /// Reads the rows, unlike everything else here; empty before the first
+    /// refresh.
+    pub fn since(&self, since_ms: i64) -> Since {
+        let state = &self.store.state;
+        let mut buckets = self.store.buckets_since(since_ms).unwrap_or_default();
+        // Each group's project, as its buckets have it.
+        let mut projects: HashMap<i64, &str> = HashMap::new();
         for (key, bucket) in &state.buckets {
-            by_group
-                .entry(key.group)
-                .or_default()
-                .push((key.model, bucket));
+            projects.entry(key.group).or_insert(&bucket.project);
         }
-        let mut summaries: Vec<SessionSummary> = by_group
-            .into_iter()
-            .filter_map(|(group, buckets)| {
-                let session_id = state.group_name(group)?.to_owned();
-                let first = buckets.iter().min_by_key(|(_, bucket)| bucket.first_ts)?;
-                let mut summary = SessionSummary {
-                    session_id,
-                    project_path: first.1.project.clone(),
-                    cost: 0.0,
-                    total_tokens: 0,
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    message_count: 0,
-                    first_seen: i64::MAX,
-                    last_activity: i64::MIN,
-                    models: Vec::new(),
-                };
-                // Models in first-seen order: each model's earliest bucket.
-                let mut models: BTreeMap<i64, i64> = BTreeMap::new();
-                for (model, bucket) in &buckets {
-                    let a = &bucket.aggregate;
-                    summary.cost += a.cost;
-                    summary.total_tokens = summary.total_tokens.saturating_add(a.total_tokens());
-                    summary.input_tokens = summary.input_tokens.saturating_add(a.input_tokens);
-                    summary.output_tokens = summary.output_tokens.saturating_add(a.output_tokens);
-                    summary.message_count = summary
-                        .message_count
-                        .saturating_add(usize::try_from(a.messages).unwrap_or(usize::MAX));
-                    summary.first_seen = summary.first_seen.min(bucket.first_ts);
-                    summary.last_activity = summary.last_activity.max(bucket.last_ts);
-                    if state.model_name(*model).is_some() {
-                        let seen = models.entry(*model).or_insert(bucket.first_ts);
-                        *seen = (*seen).min(bucket.first_ts);
-                    }
-                }
-                let mut models: Vec<(i64, String)> = models
-                    .into_iter()
-                    .filter_map(|(model, first)| Some((first, state.model_name(model)?.to_owned())))
-                    .collect();
-                models.sort();
-                summary.models = models.into_iter().map(|(_, name)| name).collect();
-                // As `summarize_group`: a group whose records carry no usage at
-                // all is not a session worth listing.
-                (summary.total_tokens > 0).then_some(summary)
-            })
-            .collect();
-        summaries.sort_by(|a, b| {
-            b.cost
-                .partial_cmp(&a.cost)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        summaries
+        let mut models: HashMap<String, ModelTotals> = HashMap::new();
+        for (group, model, bucket) in &mut buckets {
+            if let Some(project) = projects.get(group) {
+                (*project).clone_into(&mut bucket.project);
+            }
+            let totals = models
+                .entry(state.model_name(*model).unwrap_or(UNKNOWN_MODEL).to_owned())
+                .or_default();
+            totals.cost += bucket.aggregate.cost;
+            totals.tokens = totals
+                .tokens
+                .saturating_add(bucket.aggregate.total_tokens());
+            totals.output_tokens = totals
+                .output_tokens
+                .saturating_add(bucket.aggregate.output_tokens);
+            totals.unpriced |= bucket.unpriced;
+        }
+        Since {
+            sessions: summarize(
+                state,
+                buckets
+                    .iter()
+                    .map(|(group, model, bucket)| (*group, *model, bucket)),
+            ),
+            models,
+        }
     }
 
     /// The 5-hour block `now_ms` is in, when there is one: what
@@ -345,6 +347,79 @@ impl UsageTotals {
     pub fn entries_since(&self, since_ms: i64) -> Vec<BlockEntry> {
         self.store.entries_since(since_ms).unwrap_or_default()
     }
+}
+
+/// One summary per session group of `buckets` (group, model, bucket), most
+/// expensive first; a group whose buckets carry no usage at all is left out.
+fn summarize<'a>(
+    state: &State,
+    buckets: impl Iterator<Item = (i64, i64, &'a Bucket)>,
+) -> Vec<SessionSummary> {
+    let mut by_group: BTreeMap<i64, Vec<(i64, &Bucket)>> = BTreeMap::new();
+    for (group, model, bucket) in buckets {
+        by_group.entry(group).or_default().push((model, bucket));
+    }
+    let mut summaries: Vec<SessionSummary> = by_group
+        .into_iter()
+        .filter_map(|(group, buckets)| {
+            let session_id = state.group_name(group)?.to_owned();
+            let first = buckets.iter().min_by_key(|(_, bucket)| bucket.first_ts)?;
+            let mut summary = SessionSummary {
+                session_id,
+                project_path: first.1.project.clone(),
+                cost: 0.0,
+                total_tokens: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                message_count: 0,
+                first_seen: i64::MAX,
+                last_activity: i64::MIN,
+                models: Vec::new(),
+            };
+            // Models in first-seen order: each model's earliest bucket.
+            let mut models: BTreeMap<i64, i64> = BTreeMap::new();
+            for (model, bucket) in &buckets {
+                let a = &bucket.aggregate;
+                summary.cost += a.cost;
+                summary.total_tokens = summary.total_tokens.saturating_add(a.total_tokens());
+                summary.input_tokens = summary.input_tokens.saturating_add(a.input_tokens);
+                summary.output_tokens = summary.output_tokens.saturating_add(a.output_tokens);
+                summary.message_count = summary
+                    .message_count
+                    .saturating_add(usize::try_from(a.messages).unwrap_or(usize::MAX));
+                summary.first_seen = summary.first_seen.min(bucket.first_ts);
+                summary.last_activity = summary.last_activity.max(bucket.last_ts);
+                if state.model_name(*model).is_some() {
+                    let seen = models.entry(*model).or_insert(bucket.first_ts);
+                    *seen = (*seen).min(bucket.first_ts);
+                }
+            }
+            let mut models: Vec<(i64, String)> = models
+                .into_iter()
+                .filter_map(|(model, first)| Some((first, state.model_name(model)?.to_owned())))
+                .collect();
+            models.sort();
+            summary.models = models.into_iter().map(|(_, name)| name).collect();
+            // As `summarize_group`: a group whose records carry no usage at
+            // all is not a session worth listing.
+            (summary.total_tokens > 0).then_some(summary)
+        })
+        .collect();
+    summaries.sort_by(|a, b| {
+        b.cost
+            .partial_cmp(&a.cost)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    summaries
+}
+
+/// What was used since a moment: see [`UsageTotals::since`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Since {
+    /// Per session, most expensive first.
+    pub sessions: Vec<SessionSummary>,
+    /// Per model (`unknown` for records with none).
+    pub models: HashMap<String, ModelTotals>,
 }
 
 /// The 5-hour block `now_ms` is in, over `entries` sorted oldest first: what

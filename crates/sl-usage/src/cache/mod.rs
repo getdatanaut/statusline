@@ -50,7 +50,7 @@ use crate::record::UsageRecord;
 
 pub use aggregate::{ModelAggregate, UNKNOWN_MODEL, daily_model_aggregates};
 pub use store::{BlockEntry, DB_FILE, RefreshStats, STORE_SCHEMA_VERSION};
-pub use totals::{ActiveBlock, ModelTotals, TokenTotals, UsageTotals, active_block_of};
+pub use totals::{ActiveBlock, ModelTotals, Since, TokenTotals, UsageTotals, active_block_of};
 
 /// One session group's deduped records, as the oracle holds them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

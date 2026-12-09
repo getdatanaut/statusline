@@ -493,6 +493,41 @@ impl Store {
         Ok(())
     }
 
+    /// Counted records since `since_ms`, rolled up per session group and model
+    /// as the buckets are, but on the clock rather than by day: for a window
+    /// that starts mid-day. `project` is left empty, for the caller to fill
+    /// from the buckets. `None` before the store is opened or when the read
+    /// fails.
+    pub fn buckets_since(&self, since_ms: i64) -> Option<Vec<(i64, i64, Bucket)>> {
+        let slot = lock(&self.conn);
+        let conn = slot.as_ref()?;
+        let mut statement = conn.prepare_cached(BUCKETS_SINCE).ok()?;
+        let rows = statement
+            .query_map([since_ms, source_code(self.source)], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    Bucket {
+                        aggregate: ModelAggregate {
+                            input_tokens: total_u64(row.get(2)?),
+                            output_tokens: total_u64(row.get(3)?),
+                            cache_creation_5m_tokens: total_u64(row.get(4)?),
+                            cache_creation_1h_tokens: total_u64(row.get(5)?),
+                            cache_read_tokens: total_u64(row.get(6)?),
+                            cost: row.get(7)?,
+                            messages: row.get::<_, i64>(8)?.cast_unsigned(),
+                        },
+                        unpriced: row.get::<_, i64>(9)? != 0,
+                        first_ts: row.get(10)?,
+                        last_ts: row.get(11)?,
+                        project: String::new(),
+                    },
+                ))
+            })
+            .ok()?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().ok()
+    }
+
     /// Counted records since `since_ms`, ascending. `None` before the store is
     /// opened or when the read fails.
     pub fn entries_since(&self, since_ms: i64) -> Option<Vec<BlockEntry>> {
@@ -829,6 +864,18 @@ fn bucket_from_row(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<Bucke
 
 /// A source's (`?2`) counted records since `?1`, oldest first, off
 /// `rows_timeline`.
+/// A source's (`?2`) counted records since `?1`, per group and model, off
+/// `rows_timeline`.
+const BUCKETS_SINCE: &str =
+    "SELECT group_id, model, TOTAL(input), TOTAL(output), TOTAL(cc_5m), TOTAL(cc_1h), TOTAL(cache_read),
+            TOTAL(cost), COUNT(*), COALESCE(MAX(missing_pricing), 0), MIN(timestamp_ms), MAX(timestamp_ms)
+     FROM rows WHERE source = ?2 AND counted = 1 AND timestamp_ms >= ?1 GROUP BY group_id, model";
+
+/// A `TOTAL()` of token counts, which SQLite hands back as a float.
+fn total_u64(total: f64) -> u64 {
+    sl_core::num::trunc_u64(total)
+}
+
 const ENTRIES_SINCE: &str =
     "SELECT timestamp_ms, cost, input + output + cc_5m + cc_1h + cache_read FROM rows
      WHERE source = ?2 AND counted = 1 AND timestamp_ms >= ?1 ORDER BY timestamp_ms";

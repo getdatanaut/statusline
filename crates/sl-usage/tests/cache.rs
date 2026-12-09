@@ -3063,3 +3063,58 @@ fn a_watched_refresh_follows_the_corpus_by_events_alone() {
     }
     store.assert_matches_oracle("files and a directory removed");
 }
+
+#[test]
+fn sessions_can_be_totalled_over_a_range_of_days_or_since_a_moment() {
+    let fx = CodexFixture::new("ranged");
+    // A: a big day, then a small one two days later. B: only the later day.
+    let (early, late) = ("2026-11-07T12:00:00.000Z", "2026-11-09T12:00:00.000Z");
+    write_lines(
+        &fx.rollout(THREAD_A),
+        &[
+            codex_meta(THREAD_A, "/repo/a"),
+            codex_turn("t1", "gpt-6-astra"),
+            codex_usage(THREAD_A, "t1", "r1", early, 100_000, 0, 10_000),
+            codex_usage(THREAD_A, "t1", "r2", late, 1_000, 0, 100),
+        ],
+    );
+    write_lines(
+        &fx.rollout(THREAD_B),
+        &[
+            codex_meta(THREAD_B, "/repo/b"),
+            codex_turn("t1", "gpt-6-astra"),
+            codex_usage(THREAD_B, "t1", "r1", late, 10_000, 0, 1_000),
+        ],
+    );
+    let mut totals = fx.totals();
+    fx.refresh(&mut totals);
+    let ms = |ts: &str| sl_core::format::parse_iso8601_to_epoch_ms(ts).unwrap();
+
+    let all = totals.session_summaries();
+    assert_eq!(all[0].session_id, THREAD_A, "A costs most over all time");
+
+    let recent = totals.session_summaries_from_day(&sl_usage::local_date(ms(late)));
+    let ids: Vec<&str> = recent.iter().map(|s| s.session_id.as_str()).collect();
+    assert_eq!(ids, [THREAD_B, THREAD_A], "B costs most on the last day");
+    assert_eq!(recent[1].message_count, 1, "A's last day alone");
+    assert_eq!(recent[1].project_path, "/repo/a");
+
+    let since = totals.since(ms(late) - 60_000);
+    let ids: Vec<&str> = since
+        .sessions
+        .iter()
+        .map(|s| s.session_id.as_str())
+        .collect();
+    assert_eq!(ids, [THREAD_B, THREAD_A]);
+    assert_eq!(
+        since.sessions[1].project_path, "/repo/a",
+        "filled from the buckets"
+    );
+    assert!(
+        (since.sessions.iter().map(|s| s.cost).sum::<f64>() - since.models["gpt-6-astra"].cost)
+            .abs()
+            < 1e-9,
+        "the sessions and the models add up alike"
+    );
+    assert!(totals.since(ms(late) + 60_000).sessions.is_empty());
+}
