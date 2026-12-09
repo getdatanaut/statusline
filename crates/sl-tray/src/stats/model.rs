@@ -17,7 +17,7 @@ pub const RANGES: [Range; 5] = [
     Range::Days(30),
     Range::Days(90),
 ];
-pub const DEFAULT_RANGE: Range = Range::Days(30);
+pub const DEFAULT_RANGE: Range = Range::LimitWeek;
 /// What "Limit week" shows where there is none: under All, or before any
 /// weekly limit has been seen.
 const LIMIT_WEEK_FALLBACK: Range = Range::Days(7);
@@ -96,10 +96,13 @@ pub struct Bar {
 
 /// Where a weekly limit reset, on the chart: `column` is the day, `fraction`
 /// how far through it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResetMark {
     pub column: usize,
     pub fraction: f64,
+    /// For an early reset, what it gave back: "−41%". `None` for the
+    /// week's own.
+    pub early: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -242,10 +245,7 @@ impl StatsModel {
             tiles: tiles(snapshot),
             range,
             has_limit_week: week.is_some(),
-            // The limit week starts at its reset: no line to say so.
-            resets: week
-                .filter(|_| in_week.is_none())
-                .map_or_else(Vec::new, |week| reset_marks(week.resets_at_ms, shown)),
+            resets: week.map_or_else(Vec::new, |week| reset_marks(week, shown, in_week.is_some())),
             range_note,
             range_summary,
             legend,
@@ -460,32 +460,37 @@ fn local_time(at_ms: i64, format: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Where the weekly limit resetting next at `resets_at_ms` reset before,
-/// among `days`: a week apart, back from the next. Only those in the past:
-/// the next one is past the chart's end.
-fn reset_marks(resets_at_ms: i64, days: &[DayUsage]) -> Vec<ResetMark> {
-    (1..)
-        .map(|weeks| resets_at_ms - weeks * predictions::WEEKLY_WINDOW_MS)
-        .map_while(|at| {
-            let local = chrono::DateTime::from_timestamp_millis(at)?.with_timezone(&chrono::Local);
-            let date = local.format("%Y-%m-%d").to_string();
-            let first = days.first()?;
-            (date >= first.date).then(|| {
-                let column = days.iter().position(|day| day.date == date)?;
-                let midnight = local
-                    .date_naive()
-                    .and_hms_opt(0, 0, 0)?
-                    .and_local_timezone(chrono::Local)
-                    .earliest()?
-                    .timestamp_millis();
-                Some(ResetMark {
-                    column,
-                    fraction: ((at - midnight) as f64 / DAY_MS as f64).clamp(0.0, 1.0),
-                })
-            })
-        })
-        .flatten()
-        .collect()
+/// The `week`'s resets within `days`, and its early resets; within the
+/// week itself (`in_week`), only its early resets, as it starts at its reset.
+fn reset_marks(week: &LimitWeek, days: &[DayUsage], in_week: bool) -> Vec<ResetMark> {
+    let resets = week
+        .resets
+        .iter()
+        .filter(|_| !in_week)
+        .filter_map(|at| place(*at, days, None));
+    let early = week.early.iter().filter_map(|drop| {
+        let given = format!("−{:.0}%", drop.before - drop.after);
+        place(drop.at_ms, days, Some(given))
+    });
+    resets.chain(early).collect()
+}
+
+/// Where `at` falls among `days`, if within them.
+fn place(at: i64, days: &[DayUsage], early: Option<String>) -> Option<ResetMark> {
+    let local = chrono::DateTime::from_timestamp_millis(at)?.with_timezone(&chrono::Local);
+    let date = local.format("%Y-%m-%d").to_string();
+    let column = days.iter().position(|day| day.date == date)?;
+    let midnight = local
+        .date_naive()
+        .and_hms_opt(0, 0, 0)?
+        .and_local_timezone(chrono::Local)
+        .earliest()?
+        .timestamp_millis();
+    Some(ResetMark {
+        column,
+        fraction: ((at - midnight) as f64 / DAY_MS as f64).clamp(0.0, 1.0),
+        early,
+    })
 }
 
 fn by_kind(snapshot: &Snapshot) -> Vec<Bar> {
@@ -600,7 +605,7 @@ pub fn ago(ms: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{DayModel, ModelUsage, RangedSessions};
+    use crate::snapshot::{DayModel, EarlyReset, ModelUsage, RangedSessions};
 
     const NOW: i64 = 1_788_200_000_000;
 
@@ -886,6 +891,16 @@ mod tests {
             // 7 days after the 13th at $10, and $5 of the 13th's $10.
             cost: 75.0,
             models: vec![("a".into(), 75.0)],
+            resets: vec![
+                resets_at_ms - 2 * predictions::WEEKLY_WINDOW_MS,
+                resets_at_ms - predictions::WEEKLY_WINDOW_MS,
+            ],
+            // Given back on the 16th, from 80% to 40%.
+            early: vec![EarlyReset {
+                at_ms: local_ms("2026-10-16", 10.0),
+                before: 80.0,
+                after: 40.0,
+            }],
         });
         let model = StatsModel::build(&snapshot, Range::LimitWeek, Tab::Latest, now);
         assert_eq!(model.range, Range::LimitWeek);
@@ -924,15 +939,32 @@ mod tests {
             early.range_summary
         );
         assert_eq!(model.columns[1].total, 10.0);
-        assert!(model.resets.is_empty(), "it starts at its reset");
+        let early = |marks: &[ResetMark]| -> Vec<(usize, Option<String>)> {
+            marks
+                .iter()
+                .map(|mark| (mark.column, mark.early.clone()))
+                .collect()
+        };
+        assert_eq!(
+            early(&model.resets),
+            [(3, Some("\u{2212}40%".to_owned()))],
+            "it starts at its reset: only the early one, on the 16th"
+        );
         let eight = StatsModel::build(&snapshot, Range::Days(8), Tab::Latest, now);
-        assert_eq!(eight.resets.len(), 1);
-        assert_eq!(eight.resets[0].column, 0, "the 13th, first of 8 days");
+        assert_eq!(
+            early(&eight.resets),
+            [(0, None), (3, Some("\u{2212}40%".to_owned()))],
+            "the 13th, first of 8 days, and the 16th"
+        );
         assert!((eight.resets[0].fraction - 14.0 / 24.0).abs() < 0.05);
+        assert!((eight.resets[1].fraction - 10.0 / 24.0).abs() < 0.05);
 
         let month = StatsModel::build(&snapshot, Range::Days(30), Tab::Latest, now);
-        let columns: Vec<usize> = month.resets.iter().map(|mark| mark.column).collect();
-        assert_eq!(columns, [12, 5], "the 13th and the 6th, newest first");
+        assert_eq!(
+            early(&month.resets),
+            [(5, None), (12, None), (15, Some("\u{2212}40%".to_owned()))],
+            "the 6th, the 13th and the 16th"
+        );
 
         snapshot.limit_week = None;
         let none = StatsModel::build(&snapshot, Range::LimitWeek, Tab::Latest, now);

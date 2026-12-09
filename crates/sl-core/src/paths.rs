@@ -83,6 +83,38 @@ pub fn limits_path() -> PathBuf {
     cache_dir().join(LIMITS_FILE)
 }
 
+/// The weekly limits' history, under [`cache_dir`]: one
+/// [`crate::types::LimitEvent`] a line, appended, never rewritten.
+pub const LIMITS_HISTORY_FILE: &str = "limits-history.jsonl";
+
+/// `<cache dir>/limits-history.jsonl`: appended by the status-line hook (Claude
+/// Code's windows) and the tray (Codex's), read by the tray.
+pub fn limits_history_path() -> PathBuf {
+    cache_dir().join(LIMITS_HISTORY_FILE)
+}
+
+/// Append `lines` to `path`, creating it and its directory. One write, opened
+/// to append: lines from processes writing at once do not interleave, a line
+/// being far shorter than what an append writes whole. Best effort: `false`
+/// when it could not be written.
+pub fn append_lines(path: &Path, lines: &[String]) -> bool {
+    use std::io::Write;
+    if lines.is_empty() {
+        return true;
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .is_ok()
+}
+
 /// `<cache dir>/codex-limits.json`: what the tray has seen of Codex's weekly
 /// window, kept between its runs.
 pub fn codex_limits_path() -> PathBuf {

@@ -26,7 +26,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use sl_core::types::{LimitsCapture, RateLimitWindow};
+use sl_core::types::{LimitEvent, LimitsCapture, RateLimitWindow};
 use sl_usage::aggregate::SessionSummary;
 use sl_usage::cache::{ActiveBlock, ModelAggregate, TokenTotals, UNKNOWN_MODEL, UsageTotals};
 #[cfg(test)]
@@ -73,8 +73,9 @@ pub struct RangedSessions {
     pub stats: SessionStats,
 }
 
-/// The weekly limit's window so far, for the Stats window's "Limit week".
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The weekly limit's window so far, for the Stats window's "Since Reset",
+/// and when the limit reset before, for its chart.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LimitWeek {
     /// When the window started: its reset, a week before the next.
@@ -84,6 +85,123 @@ pub struct LimitWeek {
     pub cost: f64,
     /// Each model's cost since `start_ms`, costliest first.
     pub models: Vec<(String, f64)>,
+    /// When the limit reset, oldest first, back past the longest range: as
+    /// the history recorded them, and before it began, a week apart.
+    #[serde(default)]
+    pub resets: Vec<i64>,
+    /// Each early reset the history recorded, oldest first.
+    #[serde(default)]
+    pub early: Vec<EarlyReset>,
+}
+
+/// An early reset: when it was seen, and the percentage it fell from and to.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarlyReset {
+    pub at_ms: i64,
+    pub before: f64,
+    pub after: f64,
+}
+
+/// How far back [`LimitWeek::resets`] go: past the longest range.
+const RESETS_BACK_MS: i64 = 100 * 86_400_000;
+
+/// The weekly limits' history: each line of `limits-history.jsonl` that
+/// parses. Empty when there is none.
+pub fn read_limit_history(path: &std::path::Path) -> Vec<LimitEvent> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Give each view's limit week its resets and early resets from `history`.
+pub fn attach_limit_history(snapshots: &mut Snapshots, history: &[LimitEvent], now_ms: i64) {
+    let views = [
+        (Some(&mut snapshots.claude), "claude"),
+        (snapshots.codex.as_mut(), "codex"),
+    ];
+    for (snapshot, source) in views {
+        if let Some(week) = snapshot.and_then(|snapshot| snapshot.limit_week.as_mut()) {
+            let mine: Vec<&LimitEvent> = history
+                .iter()
+                .filter(|event| event.source == source && event.window == "seven_day")
+                .collect();
+            week.resets = reset_times(&mine, week.start_ms, now_ms);
+            week.early = early_resets(&mine);
+        }
+    }
+}
+
+/// When the limit whose window in progress began at `start_ms` reset: each
+/// recorded window's start, and its end once past unless the next window
+/// began before it (it was cut short there), and before the first recorded,
+/// a week apart. As far back as [`RESETS_BACK_MS`].
+pub(crate) fn reset_times(history: &[&LimitEvent], start_ms: i64, now_ms: i64) -> Vec<i64> {
+    const HOUR: i64 = 3_600_000;
+    let week = crate::predictions::WEEKLY_WINDOW_MS;
+    let starts: Vec<i64> = history
+        .iter()
+        .map(|event| event.resets_at_ms - week)
+        .chain([start_ms])
+        .collect();
+    let ends = history
+        .iter()
+        .map(|event| event.resets_at_ms)
+        .filter(|end| {
+            !starts
+                .iter()
+                .any(|start| *start > *end - week + HOUR && *start < *end - HOUR)
+        });
+    let mut times: Vec<i64> = starts
+        .iter()
+        .copied()
+        .chain(ends)
+        .filter(|at| *at <= now_ms)
+        .collect();
+    times.sort_unstable();
+    // One reset, however many readings said it, to the minute or so.
+    times.dedup_by(|later, earlier| *later - *earlier < HOUR);
+    let first = times.first().copied().unwrap_or(start_ms);
+    let back = (1..)
+        .map(|weeks| first - weeks * week)
+        .take_while(|at| *at >= now_ms - RESETS_BACK_MS);
+    let mut all: Vec<i64> = back.chain(times).collect();
+    all.sort_unstable();
+    all
+}
+
+/// The early resets `history` recorded, each once: two processes can see
+/// the same one.
+fn early_resets(history: &[&LimitEvent]) -> Vec<EarlyReset> {
+    let mut out: Vec<(i64, EarlyReset)> = Vec::new();
+    let mut drops: Vec<(i64, EarlyReset)> = history
+        .iter()
+        .filter_map(|event| {
+            let (before, after) = event.drop?;
+            Some((
+                event.resets_at_ms,
+                EarlyReset {
+                    at_ms: event.at_ms,
+                    before,
+                    after,
+                },
+            ))
+        })
+        .collect();
+    drops.sort_by_key(|(_, drop)| drop.at_ms);
+    for (window, drop) in drops {
+        let seen = out.iter().any(|(held, earlier)| {
+            (held - window).abs() <= 60_000
+                && ((earlier.before - drop.before).abs() < 0.5
+                    || (earlier.after - drop.after).abs() < 0.5)
+        });
+        if !seen {
+            out.push((window, drop));
+        }
+    }
+    out.into_iter().map(|(_, drop)| drop).collect()
 }
 
 /// One period's folded totals (a day, a week, a month, ...).
@@ -725,6 +843,7 @@ fn fold_limit_week(
             .filter(|usage| usage.cost > 0.0)
             .map(|usage| (usage.model, usage.cost))
             .collect(),
+        ..LimitWeek::default()
     };
     (week, sessions)
 }
@@ -2295,6 +2414,83 @@ mod tests {
         let mut totals = UsageTotals::empty_for(&fixture.cache_dir, sl_usage::Source::Codex);
         totals.refresh_files(&[file], pricing(), RefreshMode::Incremental);
         totals
+    }
+
+    #[test]
+    fn the_history_gives_a_limit_week_its_resets_and_early_resets() {
+        const WEEK: i64 = crate::predictions::WEEKLY_WINDOW_MS;
+        const HOUR: i64 = 3_600_000;
+        let now = 1_800_000_000_000;
+        let resets_at = now + 2 * 86_400_000;
+        let start = resets_at - WEEK;
+        let event =
+            |source: &str, resets_at_ms: i64, at_ms: i64, drop: Option<(f64, f64)>| LimitEvent {
+                source: source.to_owned(),
+                window: "seven_day".to_owned(),
+                resets_at_ms,
+                at_ms,
+                used: drop.is_none().then_some(10.0),
+                drop,
+            };
+        let history = [
+            // Last week's window, recorded; it was cut short: this one began
+            // three hours before it was due to end.
+            event("claude", start + 3 * HOUR, start - 2 * 86_400_000, None),
+            event(
+                "claude",
+                start + 3 * HOUR,
+                start - 86_400_000,
+                Some((81.0, 40.0)),
+            ),
+            // The same reset, seen by another process a minute on.
+            event(
+                "claude",
+                start + 3 * HOUR,
+                start - 86_400_000 + 60_000,
+                Some((81.0, 40.0)),
+            ),
+            event("claude", resets_at, start + HOUR, None),
+            // Another source's, or another window's, are not this one's.
+            event("codex", resets_at, start + 2 * HOUR, Some((50.0, 10.0))),
+            LimitEvent {
+                window: "seven_day_opus".to_owned(),
+                ..event("claude", resets_at, start + 2 * HOUR, Some((60.0, 20.0)))
+            },
+        ];
+        let mut views = Snapshots::empty(now);
+        views.claude.limit_week = Some(LimitWeek {
+            start_ms: start,
+            resets_at_ms: resets_at,
+            ..LimitWeek::default()
+        });
+        attach_limit_history(&mut views, &history, now);
+        let week = views.claude.limit_week.unwrap();
+        assert_eq!(
+            week.early,
+            [EarlyReset {
+                at_ms: start - 86_400_000,
+                before: 81.0,
+                after: 40.0
+            }]
+        );
+        let last = week.resets.len() - 1;
+        assert_eq!(
+            week.resets[last - 2..],
+            [start - 2 * WEEK + 3 * HOUR, start - WEEK + 3 * HOUR, start],
+            "a week apart before the history; then each window's start, not \
+             the end the cut-short one was due"
+        );
+        assert_eq!(
+            reset_times(&[], start, now),
+            (0..=14)
+                .rev()
+                .map(|weeks| start - weeks * WEEK)
+                .filter(|at| *at >= now - RESETS_BACK_MS)
+                .collect::<Vec<_>>(),
+            "no history: a week apart from this window's start"
+        );
+        assert!(week.resets[0] >= now - RESETS_BACK_MS);
+        assert!(week.resets.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

@@ -142,7 +142,9 @@ line from the use so far. Codex's weekly meter forecasts the same way, from
 Codex's own usage. An early reset of a window, which lowers its percentage but
 not the use behind it, is counted back into the rate: Claude Code's as the
 status line sees it, Codex's as the tray sees its newest reading fall (kept in
-`~/.cache/statusline/codex-limits.json`). `cargo run --release -p sl-usage
+`~/.cache/statusline/codex-limits.json`). Both also append to
+`~/.cache/statusline/limits-history.jsonl` each weekly reading that moved and
+each early reset, with when it was seen, for the Stats chart. `cargo run --release -p sl-usage
 --example forecast_backtest` replays past weeks to compare the forecast with
 the straight line. The meters are bars or rings, whichever
 **Meters** is set to in Settings (the gear in the footer opens a small Settings
@@ -150,10 +152,12 @@ window). On the spend line, an **Auto caffeinate** switch (on by default, rememb
 launches) keeps the Mac from idle-sleeping while any session is working; sessions in
 `/rc` keep it awake either way. The **Stats** button (the chart beside Quit) opens a native window with
 the rest: today / this week / this month
-(and where the month is heading) / all time, daily cost over 3, 7, 30 or 90 days
-or the ****Since Reset**** (from the weekly limit's last reset, on the clock; Claude
-Code and Codex alone, as All has two) stacked by model with a dotted line at each
-weekly reset, cost by model, tokens by kind, and the range's sessions: their
+(and where the month is heading) / all time, daily cost **Since Reset** (the
+default: from the weekly limit's last reset, on the clock; Claude Code and Codex
+alone, as All has two) or over 3, 7, 30 or 90 days, stacked by model, with a
+dotted line at each weekly reset (as the history recorded it, and a week apart
+before it began) and an orange one at each early reset, saying what it gave
+back; cost by model, tokens by kind, and the range's sessions: their
 averages, the latest and the most expensive, each with its cost within the
 range, its share of the range, and its cost over all time where that is more;
 then every model with its tier.
