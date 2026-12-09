@@ -150,7 +150,14 @@ impl WeekSeen {
                 if at_ms <= week.last_at_ms {
                     return false;
                 }
-                if week.last_used - used >= MIN_DROP {
+                // Readings that flip between two levels -- two sessions on
+                // different accounts, say -- would fall to the same one again
+                // and again: one reset, as Claude Code's (`statusline::limits`).
+                if week.last_used - used >= MIN_DROP
+                    && !week.drops.iter().any(|(before, after)| {
+                        (before - week.last_used).abs() < 0.5 || (after - used).abs() < 0.5
+                    })
+                {
                     week.drops.push((week.last_used, used));
                 }
                 week.last_at_ms = at_ms;
@@ -609,6 +616,10 @@ mod tests {
             30.0,
             "a point's wobble is no reset"
         );
+        // Falling to the same level again is the same reset, not another.
+        lines.push(token_count("2026-11-10T00:00:00.000Z", 50.0, 10_080));
+        let path = rollout(&dir, "a.jsonl", &lines);
+        assert_eq!(forgiven(&mut limits, &path), 30.0, "50% again");
         // The next run of the tray still knows.
         assert_eq!(
             forgiven(&mut CodexLimits::persisted(state.clone()), &path),
@@ -621,7 +632,7 @@ mod tests {
         );
         // A new week starts with nothing given back.
         lines.push(
-            token_count("2026-11-10T00:00:00.000Z", 2.0, 10_080)
+            token_count("2026-11-10T01:00:00.000Z", 2.0, 10_080)
                 .replace("1794418728", "1795023528"),
         );
         let path = rollout(&dir, "a.jsonl", &lines);
