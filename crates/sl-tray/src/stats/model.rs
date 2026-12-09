@@ -11,11 +11,11 @@ use crate::snapshot::{
 
 /// The ranges the toolbar offers.
 pub const RANGES: [Range; 5] = [
+    Range::LimitWeek,
     Range::Days(3),
     Range::Days(7),
     Range::Days(30),
     Range::Days(90),
-    Range::LimitWeek,
 ];
 pub const DEFAULT_RANGE: Range = Range::Days(30);
 /// What "Limit week" shows where there is none: under All, or before any
@@ -28,7 +28,7 @@ const DAY_MS: i64 = 86_400_000;
 pub fn range_label(range: Range) -> String {
     match range {
         Range::Days(days) => format!("{days} Days"),
-        Range::LimitWeek => "Limit Week".to_owned(),
+        Range::LimitWeek => "Since Reset".to_owned(),
     }
 }
 
@@ -178,14 +178,22 @@ impl StatsModel {
         let shown = shown.as_slice();
         let (cost, range_summary, range_note, by_model) = if let Some(week) = in_week {
             let since = local_time(week.start_ms, "%a %H:%M");
-            let days_in = ((now_ms - week.start_ms) as f64 / DAY_MS as f64).max(1.0);
+            // A day's rate once a day has gone by; until then, an hour's.
+            let elapsed = (now_ms - week.start_ms).max(1);
+            let rate = if elapsed >= DAY_MS {
+                format!(
+                    "{} a day",
+                    money(week.cost / (elapsed as f64 / DAY_MS as f64))
+                )
+            } else {
+                format!(
+                    "{} an hour",
+                    money(week.cost / (elapsed as f64 / 3_600_000.0))
+                )
+            };
             (
                 week.cost,
-                format!(
-                    "{} since the reset {since} · {} a day",
-                    money(week.cost),
-                    money(week.cost / days_in)
-                ),
+                format!("{} since the reset {since} · {rate}", money(week.cost)),
                 format!("since {since}"),
                 week.models
                     .iter()
@@ -212,7 +220,18 @@ impl StatsModel {
             .iter()
             .find(|ranged| ranged.range == range)
             .map_or(&snapshot.sessions, |ranged| &ranged.stats);
-        let (legend, columns) = chart(shown, &slots);
+        let (legend, mut columns) = chart(shown, &slots);
+        // The week's first day counts only from the reset: say so.
+        if let Some(week) = in_week
+            && let Some(first) = columns.first_mut()
+            && shown
+                .first()
+                .is_some_and(|day| day.date == sl_usage::local_date(week.start_ms))
+        {
+            let at = local_time(week.start_ms, "%H:%M");
+            first.short = format!("{} {at}", first.short);
+            first.long = format!("{} from {at}", first.long);
+        }
         let max = columns
             .iter()
             .map(|column| column.total)
@@ -871,7 +890,7 @@ mod tests {
         let model = StatsModel::build(&snapshot, Range::LimitWeek, Tab::Latest, now);
         assert_eq!(model.range, Range::LimitWeek);
         assert_eq!(model.columns.len(), 8, "the 13th to the 20th");
-        assert_eq!(model.columns[0].short, "Oct 13");
+        assert_eq!(model.columns[1].short, "Oct 14");
         assert!(
             model.range_summary.starts_with("$75.00 since the reset "),
             "{}",
@@ -884,6 +903,25 @@ mod tests {
         assert_eq!(
             model.columns[0].total, 5.0,
             "the first day from the reset on"
+        );
+        assert_eq!(model.columns[0].short, "Oct 13 14:00");
+        assert_eq!(model.columns[0].long, "Tue, Oct 13 from 14:00");
+        // $75 over the 6 days and 19 hours since.
+        assert!(
+            model.range_summary.ends_with("$11.04 a day"),
+            "{}",
+            model.range_summary
+        );
+        let early = StatsModel::build(
+            &snapshot,
+            Range::LimitWeek,
+            Tab::Latest,
+            resets_at_ms - predictions::WEEKLY_WINDOW_MS + 5 * 3_600_000,
+        );
+        assert!(
+            early.range_summary.ends_with("$15.00 an hour"),
+            "under a day: {}",
+            early.range_summary
         );
         assert_eq!(model.columns[1].total, 10.0);
         assert!(model.resets.is_empty(), "it starts at its reset");

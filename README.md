@@ -151,7 +151,7 @@ launches) keeps the Mac from idle-sleeping while any session is working; session
 `/rc` keep it awake either way. The **Stats** button (the chart beside Quit) opens a native window with
 the rest: today / this week / this month
 (and where the month is heading) / all time, daily cost over 3, 7, 30 or 90 days
-or the **Limit Week** (from the weekly limit's last reset, on the clock; Claude
+or the ****Since Reset**** (from the weekly limit's last reset, on the clock; Claude
 Code and Codex alone, as All has two) stacked by model with a dotted line at each
 weekly reset, cost by model, tokens by kind, and the range's sessions: their
 averages, the latest and the most expensive, each with its cost within the
