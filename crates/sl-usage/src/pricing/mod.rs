@@ -24,7 +24,10 @@
 //!   of `cost.tiers` becomes the model's [`LongPrompt`] list (Claude Haiku
 //!   5.5's 100k band, OpenAI's 272k one).
 //! - `fast-multiplier-overrides.json`: ccusage's, from `ccusage-core` at the
-//!   same commit. Read for Codex's priority tier and for Claude's fast mode --
+//!   same commit, plus `gpt-6.2-astra` and `gpt-6.3-astra` at 2x, added by hand:
+//!   ccusage's at `9de64a03` still lacks them, and LiteLLM prices both
+//!   models' priority tier at twice the standard rate. Read for Codex's
+//!   priority tier and for Claude's fast mode --
 //!   see [`PricingMap::fast_multiplier`]. Claude's fast mode folds a `-fast`
 //!   suffix into the model id; where a catalog lists that id (Opus 4.8, 5,
 //!   5.5) its own entry supplies the rate, and otherwise (Opus 4.6, 4.7) the
@@ -41,10 +44,10 @@
 //!   `model_prices_and_context_window.json`, fetched once and committed (not
 //!   fetched at build or run time):
 //!   - Source: `https://raw.githubusercontent.com/BerriAI/litellm/<sha>/model_prices_and_context_window.json`
-//!   - Pinned commit: `061cdc75fa9dfcb52b0aa0cc304297193543886e` (tip of
+//!   - Pinned commit: `d143aad4a62cc616f050c98d46cc8c22f2dbdbb0` (tip of
 //!     `BerriAI/litellm`'s default branch at fetch time, resolved via
 //!     `git ls-remote https://github.com/BerriAI/litellm HEAD`)
-//!   - Fetch date: 2026-12-06, for Codex's `gpt-6.2-astra`. The models.dev
+//!   - Fetch date: 2026-12-13, for Codex's `gpt-6.3-astra`. The models.dev
 //!     snapshot was not refreshed with it: ccusage's at that date no longer
 //!     lists `claude-opus-5-5-fast`, which would price Opus 5.5's fast mode
 //!     at the standard rate.
@@ -1363,39 +1366,39 @@ mod tests {
     }
 
     #[test]
-    fn codex_gpt_6_2_astra_is_priced_with_its_long_context_band() {
+    fn codex_gpt_6_2_and_6_3_astra_are_priced_with_their_long_context_band() {
         let map = PricingMap::new();
-        let pricing = map
-            .find("gpt-6.2-astra")
-            .expect("listed since the 2026-12-06 refresh");
-        // $8 in and $40 out per million, under 272k of prompt.
-        let short = UsageTokens {
-            input: 100_000,
-            output: 10_000,
-            ..UsageTokens::default()
-        };
-        assert!(
-            (calculate_cost(pricing, &short) - 1.2).abs() < 1e-9,
-            "{}",
-            calculate_cost(pricing, &short)
-        );
-        // Over it, the long-context rates: $16 and $60.
-        let long = UsageTokens {
-            input: 300_000,
-            output: 10_000,
-            ..UsageTokens::default()
-        };
-        assert!(
-            (calculate_cost(pricing, &long) - 5.4).abs() < 1e-9,
-            "{}",
-            calculate_cost(pricing, &long)
-        );
+        // 6.2 listed since the 2026-12-06 refresh, 6.3 since 2026-12-13's;
+        // OpenAI kept 6.3 at 6.2's prices.
+        for model in ["gpt-6.2-astra", "gpt-6.3-astra"] {
+            let pricing = map
+                .find(model)
+                .unwrap_or_else(|| panic!("{model} is listed"));
+            // $8 in and $40 out per million, under 272k of prompt.
+            let short = UsageTokens {
+                input: 100_000,
+                output: 10_000,
+                ..UsageTokens::default()
+            };
+            let cost = calculate_cost(pricing, &short);
+            assert!((cost - 1.2).abs() < 1e-9, "{model}: {cost}");
+            // Over it, the long-context rates: $16 and $60.
+            let long = UsageTokens {
+                input: 300_000,
+                output: 10_000,
+                ..UsageTokens::default()
+            };
+            let cost = calculate_cost(pricing, &long);
+            assert!((cost - 5.4).abs() < 1e-9, "{model}: {cost}");
+        }
     }
 
     #[test]
     fn the_priority_tier_multiplier_comes_from_the_overrides() {
         let map = PricingMap::new();
         assert_eq!(map.fast_multiplier("gpt-6-astra"), 2.0);
+        assert_eq!(map.fast_multiplier("gpt-6.2-astra"), 2.0);
+        assert_eq!(map.fast_multiplier("gpt-6.3-astra"), 2.0);
         assert_eq!(map.fast_multiplier("gpt-5.5"), 2.5);
         assert_eq!(
             map.fast_multiplier("codex-auto-review"),
