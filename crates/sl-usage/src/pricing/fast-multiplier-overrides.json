@@ -7,6 +7,8 @@
 		"gpt-5.4": 2.0,
 		"gpt-5.3-codex": 2.0,
 		"gpt-6-astra": 2.0,
+		"gpt-6.2-astra": 2.0,
+		"gpt-6.3-astra": 2.0,
 		"gpt-6-sol": 2.0,
 		"gpt-6.1-sol": 2.0,
 		"gpt-6.1-terra": 2.0,
