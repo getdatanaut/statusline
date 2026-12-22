@@ -191,6 +191,7 @@ fn matches(entry: &Remembered, query: &str) -> bool {
         match entry.provider {
             crate::view_prefs::Source::Claude => "claude",
             crate::view_prefs::Source::Codex => "codex",
+            crate::view_prefs::Source::Agy => "agy antigravity gemini",
         }
     )
     .to_lowercase();

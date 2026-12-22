@@ -23,8 +23,7 @@ pub fn capture_context(
     now_ms: i64,
 ) {
     let Some(path) = payload
-        .session_id
-        .as_deref()
+        .effective_session_id()
         .and_then(|id| sl_core::paths::context_file(cache_dir, id))
     else {
         return;

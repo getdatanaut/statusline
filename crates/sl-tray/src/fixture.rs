@@ -56,6 +56,7 @@ pub(crate) fn load(spec: &str) -> Result<Fixture, String> {
             for snapshot in snapshots_mut(&mut fixture.snapshots) {
                 snapshot.rate_limits = None;
                 snapshot.codex_limits = None;
+                snapshot.agy_limits = None;
             }
         }
         "empty" => {
@@ -73,6 +74,7 @@ pub(crate) fn load(spec: &str) -> Result<Fixture, String> {
             fixture.snapshots = Snapshots {
                 claude: snapshot.clone(),
                 codex: Some(snapshot.clone()),
+                agy: Some(snapshot.clone()),
                 all: Some(snapshot),
             };
         }
@@ -88,6 +90,7 @@ pub(crate) fn load(spec: &str) -> Result<Fixture, String> {
 fn snapshots_mut(snapshots: &mut Snapshots) -> impl Iterator<Item = &mut Snapshot> {
     std::iter::once(&mut snapshots.claude)
         .chain(snapshots.codex.as_mut())
+        .chain(snapshots.agy.as_mut())
         .chain(snapshots.all.as_mut())
 }
 
@@ -201,16 +204,39 @@ fn closed() -> Vec<Remembered> {
     closed
 }
 
-/// Usage for each provider: a month of history, a block in progress, both
+/// Usage for each provider: a month of history, a block in progress, all
 /// tools' limits.
 fn snapshots() -> Snapshots {
-    let claude = snapshot(1.0, Some(claude_limits()), None);
-    let codex = snapshot(0.25, None, Some(codex_limits()));
-    let all = snapshot(1.25, Some(claude_limits()), Some(codex_limits()));
+    let claude = snapshot(1.0, Some(claude_limits()), None, None);
+    let codex = snapshot(0.25, None, Some(codex_limits()), None);
+    let agy = snapshot(0.20, None, None, Some(agy_limits()));
+    let all = snapshot(
+        1.45,
+        Some(claude_limits()),
+        Some(codex_limits()),
+        Some(agy_limits()),
+    );
     Snapshots {
         claude,
         codex: Some(codex),
+        agy: Some(agy),
         all: Some(all),
+    }
+}
+
+fn agy_limits() -> LimitsSnapshot {
+    let window = |used_percent: f64, resets_in_min: i64| {
+        Some(LimitWindow {
+            used_percent,
+            resets_at_ms: Some(NOW + resets_in_min * MIN),
+            window_minutes: None,
+            forgiven_percent: 0.0,
+        })
+    };
+    LimitsSnapshot {
+        captured_at_ms: NOW - 2 * MIN,
+        five_hour: window(14.0, 220),
+        seven_day: window(22.0, 4 * 24 * 60),
     }
 }
 
@@ -248,6 +274,7 @@ fn snapshot(
     scale: f64,
     rate_limits: Option<LimitsSnapshot>,
     codex_limits: Option<LimitsSnapshot>,
+    agy_limits: Option<LimitsSnapshot>,
 ) -> Snapshot {
     let mut snapshot = Snapshot::empty(NOW);
     snapshot.generated_at_ms = NOW - 29_000;
@@ -354,6 +381,7 @@ fn snapshot(
         .collect();
     let weekly = rate_limits
         .or(codex_limits)
+        .or(agy_limits)
         .and_then(|limits| limits.seven_day)
         .and_then(|window| window.resets_at_ms);
     if let Some(resets_at_ms) = weekly {
@@ -389,6 +417,7 @@ fn snapshot(
     }
     snapshot.rate_limits = rate_limits;
     snapshot.codex_limits = codex_limits;
+    snapshot.agy_limits = agy_limits;
     snapshot
 }
 

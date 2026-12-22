@@ -44,13 +44,14 @@
 //!   `model_prices_and_context_window.json`, fetched once and committed (not
 //!   fetched at build or run time):
 //!   - Source: `https://raw.githubusercontent.com/BerriAI/litellm/<sha>/model_prices_and_context_window.json`
-//!   - Pinned commit: `d143aad4a62cc616f050c98d46cc8c22f2dbdbb0` (tip of
+//!   - Pinned commit: `78d274dd5034f81d175c7e98adf9bec086c86f74` (tip of
 //!     `BerriAI/litellm`'s default branch at fetch time, resolved via
 //!     `git ls-remote https://github.com/BerriAI/litellm HEAD`)
-//!   - Fetch date: 2026-12-13, for Codex's `gpt-6.3-astra`. The models.dev
-//!     snapshot was not refreshed with it: ccusage's at that date no longer
-//!     lists `claude-opus-5-5-fast`, which would price Opus 5.5's fast mode
-//!     at the standard rate.
+//!   - Fetch date: 2026-12-22, for Antigravity's Gemini 4 models
+//!     (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`,
+//!     `gemini-helium`). The models.dev snapshot stays pinned: ccusage's at
+//!     that date no longer lists `claude-opus-5-5-fast`, which would price
+//!     Opus 5.5's fast mode at the standard rate.
 
 use rustc_hash::FxHashMap;
 use serde::Deserialize;
@@ -707,6 +708,14 @@ impl PricingMap {
     /// Whether a catalog lists `model` under exactly that id.
     fn lists(&self, model: &str) -> bool {
         self.litellm.contains_key(model) || self.models_dev.contains_key(model)
+    }
+
+    /// Exact-key lookup across LiteLLM then models.dev, with no fuzzy scan.
+    pub fn find_exact(&self, model: &str) -> Option<Pricing> {
+        self.litellm
+            .get(model)
+            .or_else(|| self.models_dev.get(model))
+            .map(|entry| entry.pricing)
     }
 
     /// Identifies what this map would charge: the embedded catalogs and the

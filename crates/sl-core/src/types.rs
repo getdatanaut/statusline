@@ -1,12 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-/// JSON piped to the statusLine command by Claude Code (fields we use).
+/// JSON piped to the statusLine command by Claude Code or Antigravity CLI
+/// (`agy`) (fields we use).
 ///
 /// Parsed in one pass, so a field of a type this does not expect fails the
 /// whole payload and blanks the line: only fields something reads belong here.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StatusPayload {
     pub session_id: Option<String>,
+    pub conversation_id: Option<String>,
+    pub product: Option<String>,
     pub cwd: Option<String>,
     pub model: Option<Model>,
     pub workspace: Option<Workspace>,
@@ -15,12 +18,47 @@ pub struct StatusPayload {
     pub context_window: Option<ContextWindow>,
     pub effort: Option<Effort>,
     pub rate_limits: Option<RateLimits>,
+    pub quota: Option<std::collections::HashMap<String, QuotaBucket>>,
+    pub agent: Option<Agent>,
+    pub terminal_width: Option<usize>,
+}
+
+impl StatusPayload {
+    /// Whether this payload came from Antigravity CLI (`agy`).
+    pub fn is_agy(&self) -> bool {
+        self.product.as_deref() == Some("antigravity")
+    }
+
+    /// The session/conversation id, falling back to `conversation_id`.
+    pub fn effective_session_id(&self) -> Option<&str> {
+        self.session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.conversation_id.as_deref().filter(|id| !id.is_empty()))
+    }
+
+    /// Rate-limit windows from Claude Code's `rate_limits`, or converted from
+    /// Antigravity's `quota` map.
+    pub fn effective_rate_limits(&self, now_ms: i64) -> Option<RateLimits> {
+        if let Some(limits) = &self.rate_limits {
+            return Some(limits.clone());
+        }
+        let quota = self.quota.as_ref()?;
+        quota_to_rate_limits(quota, self.model.as_ref(), now_ms)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Agent {
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Model {
     pub id: Option<String>,
     pub display_name: Option<String>,
+    /// Antigravity puts the active effort level (`low`..`max`) on `model`.
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -37,10 +75,119 @@ pub struct Worktree {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Cost {
     pub total_cost_usd: Option<f64>,
+    /// Antigravity's estimated session spend in USD.
+    pub total_usd: Option<f64>,
     pub total_duration_ms: Option<f64>,
     pub total_api_duration_ms: Option<f64>,
     pub total_lines_added: Option<i64>,
     pub total_lines_removed: Option<i64>,
+}
+
+impl Cost {
+    pub fn usd(&self) -> Option<f64> {
+        self.total_cost_usd.or(self.total_usd)
+    }
+}
+
+/// One bucket in Antigravity CLI's `quota` map (`gemini-5h`, `gemini-weekly`,
+/// `3p-5h`, `3p-weekly`, ...).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QuotaBucket {
+    pub remaining_fraction: Option<f64>,
+    pub reset_time: Option<String>,
+    pub reset_in_seconds: Option<f64>,
+    pub disabled: Option<bool>,
+}
+
+impl QuotaBucket {
+    /// Convert an Antigravity quota bucket into a [`RateLimitWindow`].
+    pub fn to_window(&self, now_ms: i64) -> Option<RateLimitWindow> {
+        if self.disabled == Some(true) {
+            return None;
+        }
+        let remaining = self.remaining_fraction?;
+        let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+        let resets_at = self
+            .reset_time
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .filter(|s| crate::format::parse_iso8601_to_epoch_ms(s).is_some_and(|ms| ms > 0))
+            .map(|s| ResetsAt::Iso(s.to_owned()))
+            .or_else(|| {
+                self.reset_in_seconds
+                    .filter(|secs| secs.is_finite() && *secs > 0.0)
+                    .map(|secs| ResetsAt::Epoch((now_ms as f64 / 1000.0) + secs))
+            });
+        Some(RateLimitWindow {
+            used_percentage: Some(used),
+            utilization: None,
+            resets_at,
+        })
+    }
+}
+
+/// Whether `model` is a third-party (Claude/GPT) model inside Antigravity.
+pub fn is_third_party_model(model: Option<&Model>) -> bool {
+    let Some(model) = model else {
+        return false;
+    };
+    let matches_3p = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("claude")
+            || lower.contains("gpt")
+            || lower.contains("opus")
+            || lower.contains("sonnet")
+            || lower.contains("haiku")
+    };
+    model.id.as_deref().is_some_and(matches_3p)
+        || model.display_name.as_deref().is_some_and(matches_3p)
+}
+
+/// Fold Antigravity's `quota` bucket map into [`RateLimits`], preferring the
+/// bucket group (`gemini-` vs `3p-`) that matches the active model.
+pub fn quota_to_rate_limits<S: std::hash::BuildHasher>(
+    quota: &std::collections::HashMap<String, QuotaBucket, S>,
+    model: Option<&Model>,
+    now_ms: i64,
+) -> Option<RateLimits> {
+    let prefixes: [&str; 2] = if is_third_party_model(model) {
+        ["3p-", "gemini-"]
+    } else {
+        ["gemini-", "3p-"]
+    };
+    let pick = |suffixes: &[&str]| -> Option<RateLimitWindow> {
+        for prefix in prefixes {
+            for suffix in suffixes {
+                if let Some(bucket) = quota.get(&format!("{prefix}{suffix}"))
+                    && let Some(window) = bucket.to_window(now_ms)
+                {
+                    return Some(window);
+                }
+            }
+        }
+        // Fallback: any bucket whose key ends with one of the suffixes
+        // (sorted by key for determinism).
+        let mut keys: Vec<&String> = quota.keys().collect();
+        keys.sort();
+        for key in keys {
+            let lower = key.to_ascii_lowercase();
+            if suffixes
+                .iter()
+                .any(|suffix| lower == *suffix || lower.ends_with(&format!("-{suffix}")))
+                && let Some(window) = quota[key].to_window(now_ms)
+            {
+                return Some(window);
+            }
+        }
+        None
+    };
+
+    let five_hour = pick(&["5h", "five_hour", "five-hour"]);
+    let seven_day = pick(&["weekly", "7d", "seven_day", "seven-day"]);
+    (five_hour.is_some() || seven_day.is_some()).then_some(RateLimits {
+        five_hour,
+        seven_day,
+    })
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -136,7 +283,7 @@ pub struct LimitsCapture {
 /// processes that may write the same event twice; readers take it once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LimitEvent {
-    /// Whose limit: `claude` or `codex`.
+    /// Whose limit: `claude`, `codex`, or `agy`.
     pub source: String,
     /// The window's name, as the capture has it: `seven_day`.
     pub window: String,
@@ -190,10 +337,43 @@ pub enum ResetsAt {
 }
 
 /// JSON piped to PostToolUse hook commands (fields we use).
+///
+/// Supports both Claude Code (`session_id`, `tool_name`) and Antigravity CLI
+/// (`conversationId`, `toolCall.name`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct HookPayload {
     pub session_id: Option<String>,
     pub tool_name: Option<String>,
+    #[serde(rename = "conversationId")]
+    pub conversation_id: Option<String>,
+    #[serde(rename = "toolCall")]
+    pub tool_call: Option<HookToolCall>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct HookToolCall {
+    pub name: Option<String>,
+}
+
+impl HookPayload {
+    /// Whether this hook payload came from Antigravity CLI (camelCase
+    /// protojson).
+    pub fn is_agy(&self) -> bool {
+        self.conversation_id.is_some()
+    }
+
+    pub fn effective_session_id(&self) -> Option<&str> {
+        self.session_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or_else(|| self.conversation_id.as_deref().filter(|id| !id.is_empty()))
+    }
+
+    pub fn effective_tool_name(&self) -> Option<&str> {
+        self.tool_name
+            .as_deref()
+            .or_else(|| self.tool_call.as_ref().and_then(|tc| tc.name.as_deref()))
+    }
 }
 
 /// Per-session counters, persisted under the state dir keyed by session_id.

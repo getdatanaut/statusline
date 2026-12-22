@@ -47,7 +47,7 @@ pub struct Remembered {
     pub provider: Source,
 }
 
-/// [`Source`] as stored: `"claude"` or `"codex"`.
+/// [`Source`] as stored: `"claude"`, `"codex"`, or `"agy"`.
 mod source_key {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -61,14 +61,15 @@ mod source_key {
         serializer.serialize_str(match source {
             Source::Claude => "claude",
             Source::Codex => "codex",
+            Source::Agy => "agy",
         })
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Source, D::Error> {
-        Ok(if String::deserialize(deserializer)? == "codex" {
-            Source::Codex
-        } else {
-            Source::Claude
+        Ok(match String::deserialize(deserializer)?.as_str() {
+            "codex" => Source::Codex,
+            "agy" => Source::Agy,
+            _ => Source::Claude,
         })
     }
 }
@@ -79,6 +80,7 @@ impl Remembered {
         match self.provider {
             Source::Claude => format!("claude --resume {}", self.session_id),
             Source::Codex => format!("codex resume {}", self.session_id),
+            Source::Agy => format!("agy --resume {}", self.session_id),
         }
     }
 
@@ -439,6 +441,19 @@ impl ExistsCache {
                         sl_usage::codex::thread_of(path).as_deref()
                             == Some(entry.session_id.as_str())
                     })
+            }),
+            Source::Agy => sl_usage::agy::agy_home().and_then(|home| {
+                let transcript = home
+                    .join("brain")
+                    .join(&entry.session_id)
+                    .join(".system_generated/logs/transcript.jsonl");
+                if transcript.is_file() {
+                    return Some(transcript);
+                }
+                let db = home
+                    .join("conversations")
+                    .join(format!("{}.db", entry.session_id));
+                db.is_file().then_some(db)
             }),
         })
     }

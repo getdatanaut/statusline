@@ -94,18 +94,20 @@ pub struct StatsWindow {
     subtitle: RefCell<String>,
     /// Whose usage is shown, for the title and the toolbar's control.
     provider: Cell<Provider>,
+    /// The providers listed by the toolbar's segmented control, in segment order.
+    providers: Vec<Provider>,
 }
 
 impl StatsWindow {
-    /// The window; its toolbar's provider control, shown only when `codex`
-    /// is installed, asks for `Act::StatsProvider`.
+    /// The window; its toolbar's provider control, shown only when `providers`
+    /// has more than one entry, asks for `Act::StatsProvider`.
     pub fn new(
         mtm: MainThreadMarker,
         snapshot: &Snapshot,
         provider: Provider,
-        codex: bool,
+        providers: Vec<Provider>,
     ) -> Self {
-        Self::build(mtm, snapshot, provider, codex, true)
+        Self::build(mtm, snapshot, provider, providers, true)
     }
 
     /// For `--stats-preview`: the same window, but one that does not save its
@@ -120,7 +122,7 @@ impl StatsWindow {
             mtm,
             snapshot,
             provider,
-            view_prefs::codex_available(),
+            view_prefs::available_stats_providers(),
             false,
         );
         if let Some(width) = width {
@@ -137,7 +139,7 @@ impl StatsWindow {
         mtm: MainThreadMarker,
         snapshot: &Snapshot,
         provider: Provider,
-        codex: bool,
+        providers: Vec<Provider>,
         remember_frame: bool,
     ) -> Self {
         let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 780.0));
@@ -157,21 +159,13 @@ impl StatsWindow {
         }
 
         let view = StatsView::new(mtm, snapshot);
-        if codex {
-            let labels: Vec<&str> = Provider::ALL
-                .iter()
-                .map(|provider| provider.label())
-                .collect();
+        if providers.len() > 1 {
+            let labels: Vec<&str> = providers.iter().map(|provider| provider.label()).collect();
             let control = sl_macos::controls::segmented(mtm, &labels);
             crate::act::bind(&control, crate::act::Act::StatsProvider);
             control.setSelectedSegment(
-                isize::try_from(
-                    Provider::ALL
-                        .iter()
-                        .position(|p| *p == provider)
-                        .unwrap_or(0),
-                )
-                .unwrap_or(isize::MAX),
+                isize::try_from(providers.iter().position(|p| *p == provider).unwrap_or(0))
+                    .unwrap_or(isize::MAX),
             );
             // Before the toolbar exists: it asks for its items as it is set.
             view.ivars().provider.set(control).ok();
@@ -227,6 +221,7 @@ impl StatsWindow {
             view,
             subtitle: RefCell::new(String::new()),
             provider: Cell::new(provider),
+            providers,
         };
         this.update(snapshot, provider);
         this
@@ -249,7 +244,7 @@ impl StatsWindow {
             if let Some(control) = self.view.ivars().provider.get() {
                 control.setSelectedSegment(
                     isize::try_from(
-                        Provider::ALL
+                        self.providers
                             .iter()
                             .position(|p| *p == provider)
                             .unwrap_or(0),
@@ -917,6 +912,7 @@ fn title_for(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => "Claude Code Usage",
         Provider::Codex => "Codex Usage",
+        Provider::Agy => "Antigravity Usage",
         Provider::All => "Usage",
     }
 }

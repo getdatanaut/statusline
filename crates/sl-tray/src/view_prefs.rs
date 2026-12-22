@@ -104,23 +104,27 @@ pub enum MeterStyle {
     Rings,
 }
 
-/// Whose usage a view shows. The meters and the menu bar glyph show Claude
-/// Code's or Codex's (the footer's switch); the Stats window may show both
-/// (its toolbar). Codex is offered only when a Codex home exists; without one
-/// the tray is Claude Code's alone, whatever was saved. Sessions are listed
-/// whichever is chosen.
+/// Whose usage a view shows. The meters and the menu bar glyph show one
+/// installed tool's limits (the page marks under the meters switch between
+/// them); the Stats window may show all of them (its toolbar). Extra tools
+/// (Codex, Antigravity) are offered only when their data directories exist;
+/// without them the tray is Claude Code's alone, whatever was saved. Sessions
+/// are listed whichever is chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum Provider {
     #[default]
     Claude,
     Codex,
-    /// Both, merged: spend summed, every window's meter, every session.
+    Agy,
+    /// All installed tools, merged: spend summed, every window's meter, every
+    /// session.
     All,
 }
 
 stored_choice!(Provider {
     Claude => "claude", "Claude Code";
     Codex => "codex", "Codex";
+    Agy => "agy", "Antigravity";
     All => "all", "All";
 });
 
@@ -131,6 +135,17 @@ impl Provider {
             Provider::All => true,
             Provider::Claude => source == Source::Claude,
             Provider::Codex => source == Source::Codex,
+            Provider::Agy => source == Source::Agy,
+        }
+    }
+
+    /// The single [`Source`] this provider represents, or `None` for `All`.
+    pub fn source(self) -> Option<Source> {
+        match self {
+            Provider::Claude => Some(Source::Claude),
+            Provider::Codex => Some(Source::Codex),
+            Provider::Agy => Some(Source::Agy),
+            Provider::All => None,
         }
     }
 }
@@ -142,30 +157,60 @@ const METERS_KEY: &str = "meterStyle";
 const METER_PROVIDER_KEY: &str = "meterProvider";
 const STATS_PROVIDER_KEY: &str = "statsProvider";
 
-/// Whether a Codex home exists, and so whether Codex and All are on offer.
+/// Whether a Codex home exists, and so whether Codex is on offer.
 pub fn codex_available() -> bool {
     sl_usage::codex::codex_home().is_some()
 }
 
-/// Whether the session rows say whose they are: only when both Claude Code
-/// and Codex are installed. With one tool, a logo on every row says nothing.
-pub fn show_marks() -> bool {
-    codex_available()
-        && dirs::home_dir().is_some_and(|home| {
-            sl_core::paths::claude_config_dirs(&home)
-                .iter()
-                .any(|dir| dir.is_dir())
-        })
+/// Whether an Antigravity CLI data directory exists, and so whether
+/// Antigravity is on offer.
+pub fn agy_available() -> bool {
+    sl_usage::agy::agy_home().is_some()
 }
 
-/// Whose limits the meters and the glyph show: Claude Code's, unless Codex is
-/// installed and was chosen. Never All.
+/// The individual providers offered by the meters switcher, in order.
+/// Always starts with Claude Code; adds Codex and Antigravity when installed.
+pub fn available_meter_providers() -> Vec<Provider> {
+    let mut providers = vec![Provider::Claude];
+    if codex_available() {
+        providers.push(Provider::Codex);
+    }
+    if agy_available() {
+        providers.push(Provider::Agy);
+    }
+    providers
+}
+
+/// The providers offered by the Stats window's toolbar: every installed tool
+/// plus `All` when more than one is installed.
+pub fn available_stats_providers() -> Vec<Provider> {
+    let mut providers = available_meter_providers();
+    if providers.len() > 1 {
+        providers.push(Provider::All);
+    }
+    providers
+}
+
+/// Whether the session rows say whose they are: only when at least two tools
+/// are installed. With one tool, a logo on every row says nothing.
+pub fn show_marks() -> bool {
+    let claude = dirs::home_dir().is_some_and(|home| {
+        sl_core::paths::claude_config_dirs(&home)
+            .iter()
+            .any(|dir| dir.is_dir())
+    });
+    usize::from(claude) + usize::from(codex_available()) + usize::from(agy_available()) >= 2
+}
+
+/// Whose limits the meters and the glyph show: Claude Code's, unless another
+/// installed tool was chosen. Never All.
 pub fn load_meter_provider() -> Provider {
     match read(METER_PROVIDER_KEY)
         .as_deref()
         .and_then(Provider::parse)
     {
         Some(Provider::Codex) if codex_available() => Provider::Codex,
+        Some(Provider::Agy) if agy_available() => Provider::Agy,
         _ => Provider::Claude,
     }
 }
@@ -174,15 +219,17 @@ pub fn save_meter_provider(provider: Provider) {
     write(METER_PROVIDER_KEY, provider.key());
 }
 
-/// Whose spend the Stats window shows: Claude Code's unless Codex is installed
-/// and Codex or All was chosen.
+/// Whose spend the Stats window shows: Claude Code's unless another installed
+/// tool (or All, when more than one is installed) was chosen.
 pub fn load_stats_provider() -> Provider {
-    if !codex_available() {
+    let available = available_stats_providers();
+    if available.len() <= 1 {
         return Provider::Claude;
     }
     read(STATS_PROVIDER_KEY)
         .as_deref()
         .and_then(Provider::parse)
+        .filter(|provider| available.contains(provider))
         .unwrap_or_default()
 }
 

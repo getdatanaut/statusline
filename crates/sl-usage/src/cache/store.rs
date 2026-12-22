@@ -731,6 +731,7 @@ fn source_code(source: Source) -> i64 {
     match source {
         Source::Claude => 0,
         Source::Codex => 1,
+        Source::Agy => 2,
     }
 }
 
@@ -740,6 +741,7 @@ fn pricing_key(source: Source) -> &'static str {
     match source {
         Source::Claude => "pricing",
         Source::Codex => "pricing:codex",
+        Source::Agy => "pricing:agy",
     }
 }
 
@@ -749,6 +751,7 @@ fn zone_key(source: Source) -> &'static str {
     match source {
         Source::Claude => "zone",
         Source::Codex => "zone:codex",
+        Source::Agy => "zone:agy",
     }
 }
 
@@ -1119,10 +1122,16 @@ fn apply(
                 // Read before anything is changed: a read that fails leaves
                 // the file as stored, so the next refresh tries it again.
                 let read = match source {
-                    Source::Claude => {
-                        read_records(&path, from, stat.size, &group, &project, pricing)
-                            .map(|parsed| (parsed, None))
-                    }
+                    Source::Claude => read_records(
+                        &path,
+                        from,
+                        stat.size,
+                        &group,
+                        &project,
+                        pricing,
+                        parse_lines,
+                    )
+                    .map(|parsed| (parsed, None)),
                     Source::Codex => crate::codex::read_rollout(&path, pricing).map(|rollout| {
                         // Read whole, every time: its offset is its size.
                         let parsed = Parsed {
@@ -1132,6 +1141,20 @@ fn apply(
                         };
                         (parsed, rollout.cwd)
                     }),
+                    Source::Agy => {
+                        let cwd = crate::agy::conversation_cwd(&path);
+                        let effective_project = cwd.as_deref().unwrap_or(project.as_str());
+                        read_records(
+                            &path,
+                            from,
+                            stat.size,
+                            &group,
+                            effective_project,
+                            pricing,
+                            crate::agy::parse_lines,
+                        )
+                        .map(|parsed| (parsed, cwd))
+                    }
                 };
                 let Some((read, cwd)) = read else {
                     continue;
@@ -1638,6 +1661,7 @@ fn recompute(
                     speed_of(row.get(7)?),
                     timestamp_ms,
                 ),
+                Source::Agy => crate::agy::agy_cost(pricing, state.model_name(model), &tokens),
             };
             update.execute(params![
                 row.get::<_, i64>(0)?,
@@ -1700,6 +1724,8 @@ struct Parsed {
 /// `None` when the file cannot be opened or a read fails. A file that ends
 /// before `size` was truncated since the `stat`: what was there is read, and
 /// the next `stat` finds it shorter.
+type LineParser = fn(&[u8], &str, &str, &PricingMap) -> Vec<(u64, UsageRecord)>;
+
 fn read_records(
     path: &Path,
     from: u64,
@@ -1707,6 +1733,7 @@ fn read_records(
     fallback_session_id: &str,
     project: &str,
     pricing: &PricingMap,
+    parse: LineParser,
 ) -> Option<Parsed> {
     let mut out = Parsed {
         records: Vec::new(),
@@ -1734,7 +1761,7 @@ fn read_records(
         if let Some(last_newline) = memrchr(b'\n', &buffer) {
             let complete = last_newline + 1;
             for (offset, record) in
-                parse_lines(&buffer[..complete], fallback_session_id, project, pricing)
+                parse(&buffer[..complete], fallback_session_id, project, pricing)
             {
                 out.records.push((base + offset, record));
             }
@@ -1744,7 +1771,7 @@ fn read_records(
         }
     }
     if !buffer.is_empty() {
-        for (offset, record) in parse_lines(&buffer, fallback_session_id, project, pricing) {
+        for (offset, record) in parse(&buffer, fallback_session_id, project, pricing) {
             out.records.push((base + offset, record));
         }
     }

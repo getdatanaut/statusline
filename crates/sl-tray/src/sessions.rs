@@ -569,11 +569,13 @@ pub fn load(
     caches: &mut CacheReader,
     linear: Option<&crate::linear::LinearCache>,
     codex: Option<&mut crate::codex_sessions::CodexSessions>,
+    agy: Option<&mut crate::agy_sessions::AgySessions>,
     claude: &mut ClaudeLister,
     previous: &[OpenSession],
     projects: &mut HashMap<String, String>,
 ) -> Option<Vec<OpenSession>> {
     let codex_home = codex.as_ref().and_then(|_| sl_usage::codex::codex_home());
+    let agy_home = agy.as_ref().and_then(|_| sl_usage::agy::agy_home());
     let sessions_dir = records_dir();
     let listed = claude.list(
         Instant::now(),
@@ -583,9 +585,12 @@ pub fn load(
     let (agents, named) = listed.map_or((None, Vec::new()), |(sessions, named)| {
         (Some(sessions), named)
     });
-    let mut sessions = claude_half(agents, previous, codex_home.is_some())?;
+    let mut sessions = claude_half(agents, previous, codex_home.is_some() || agy_home.is_some())?;
     if let (Some(codex), Some(home)) = (codex, codex_home) {
         sessions.extend(codex.load(&home));
+    }
+    if let (Some(agy), Some(home)) = (agy, agy_home) {
+        sessions.extend(agy.load(&home));
     }
     let store = gh::Store::open_default();
     for session in &mut sessions {
@@ -906,7 +911,10 @@ pub fn apply_arrival(
 }
 
 /// The context capture the status line wrote for `session_id`, if any.
-fn read_context(cache_dir: &std::path::Path, session_id: &str) -> Option<ContextCapture> {
+pub(crate) fn read_context(
+    cache_dir: &std::path::Path,
+    session_id: &str,
+) -> Option<ContextCapture> {
     let path = sl_core::paths::context_file(cache_dir, session_id)?;
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
@@ -941,15 +949,19 @@ pub fn spawn(
             let mut caches = CacheReader::default();
             let mut linear = crate::linear::LinearCache::default();
             let mut codex = crate::codex_sessions::CodexSessions::default();
+            let mut agy = crate::agy_sessions::AgySessions::default();
             let mut exists = crate::sticky::ExistsCache::default();
             let github = GithubRound::default();
             let mut stack_watcher = crate::notify::StackWatcher::default();
             let mut claude = ClaudeLister::default();
             let mut projects: HashMap<String, String> = HashMap::new();
             // Rings when a session starts, ends or changes status: Claude Code
-            // rewrites its record each time.
+            // rewrites its record each time, and Antigravity updates presence/.
             let mut records = sl_usage::watch::Watch::with_bell(Some(|| SESSIONS_BELL.ring()));
-            let records_dir = [records_dir()];
+            let mut watch_dirs = vec![records_dir()];
+            if let Some(agy_home) = sl_usage::agy::agy_home() {
+                watch_dirs.push(agy_home.join("presence"));
+            }
             // When the remembered list was last written; times alone are saved
             // at most this often.
             let mut saved_at = 0_i64;
@@ -960,7 +972,7 @@ pub fn spawn(
                 SESSIONS_BELL.answer();
                 // Only to keep watching (and start, once the directory exists):
                 // what changed is read in full anyway.
-                drop(records.take(&records_dir));
+                drop(records.take(&watch_dirs));
                 let now = crate::snapshot::now_ms();
                 let poll = crate::view_prefs::load_poll();
                 let show_linear =
@@ -978,6 +990,7 @@ pub fn spawn(
                     &mut caches,
                     show_linear.then_some(&linear),
                     Some(&mut codex),
+                    Some(&mut agy),
                     &mut claude,
                     &previous.open,
                     &mut projects,

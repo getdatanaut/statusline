@@ -508,3 +508,98 @@ fn agent_segment_shows_the_session_name_and_hides_on_request() {
     inputs.options.hidden = vec!["agent".to_string()];
     assert!(!plain(&base_payload(), &inputs).contains("statusline-2a"));
 }
+
+#[test]
+fn agy_payload_renders_quota_context_cache_cost_model_and_effort() {
+    let agy = parse(
+        r#"{
+          "product": "antigravity",
+          "conversation_id": "12345678-abcd-ef01-2345-6789abcdef01",
+          "model": {
+            "id": "gemini-4-neon-high",
+            "display_name": "Gemini Neon (High)",
+            "effort": "high"
+          },
+          "context_window": {
+            "total_input_tokens": 88244,
+            "total_output_tokens": 61074,
+            "context_window_size": 1000000,
+            "used_percentage": 14.93,
+            "current_usage": {
+              "input_tokens": 10000,
+              "output_tokens": 346,
+              "cache_creation_input_tokens": 0,
+              "cache_read_input_tokens": 30000
+            }
+          },
+          "quota": {
+            "gemini-5h": {
+              "remaining_fraction": 0.90,
+              "reset_time": "2026-06-11T19:20:00Z"
+            },
+            "gemini-weekly": {
+              "remaining_fraction": 0.55,
+              "reset_time": "2026-06-12T04:00:00Z"
+            },
+            "3p-5h": {
+              "remaining_fraction": 1.0
+            }
+          },
+          "cost": {
+            "total_usd": 0.4213,
+            "subagent_usd": 0,
+            "estimated": true
+          },
+          "terminal_width": 120
+        }"#,
+    );
+    let mut inputs = base_inputs();
+    inputs.session_state = None;
+    assert_eq!(
+        plain(&agy, &inputs),
+        "Session ⠶⠤⠤⠤⠤⠤ 10% 4h 46m | Weekly ⠿⠿⠷⠤⠤⠤ 45% 13h 26m | \
+         Context ⠿⠤⠤⠤⠤⠤ 149.3k/1M | cache 30k hit / 10k miss | $0.42 | Gemini Neon ⚡high | main"
+    );
+}
+
+#[test]
+fn agy_zero_context_window_size_falls_back_to_used_percentage() {
+    let agy = parse(
+        r#"{
+          "product": "antigravity",
+          "context_window": {
+            "total_input_tokens": 5000,
+            "context_window_size": 0,
+            "used_percentage": 12.4
+          }
+        }"#,
+    );
+    let mut inputs = base_inputs();
+    inputs.session_state = None;
+    inputs.branch = None;
+    assert_eq!(plain(&agy, &inputs), "Context ⠷⠤⠤⠤⠤⠤ 12%");
+}
+
+#[test]
+fn agy_third_party_model_prefers_3p_quota_group() {
+    let agy = parse(
+        r#"{
+          "product": "antigravity",
+          "model": {
+            "id": "claude-opus-5-5-high",
+            "display_name": "Claude Opus 5.5 (High)",
+            "effort": "high"
+          },
+          "quota": {
+            "gemini-5h": { "remaining_fraction": 0.90, "reset_time": "2026-06-11T19:20:00Z" },
+            "3p-5h": { "remaining_fraction": 0.40, "reset_time": "2026-06-11T19:20:00Z" }
+          }
+        }"#,
+    );
+    let mut inputs = base_inputs();
+    inputs.session_state = None;
+    inputs.branch = None;
+    let line = plain(&agy, &inputs);
+    assert!(line.contains("60%"), "picked 3p-5h (60% used): {line}");
+    assert!(line.contains("Opus 5.5 ⚡high"), "model + effort: {line}");
+}

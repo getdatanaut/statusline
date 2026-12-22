@@ -121,6 +121,7 @@ pub fn attach_limit_history(snapshots: &mut Snapshots, history: &[LimitEvent], n
     let views = [
         (Some(&mut snapshots.claude), "claude"),
         (snapshots.codex.as_mut(), "codex"),
+        (snapshots.agy.as_mut(), "agy"),
     ];
     for (snapshot, source) in views {
         if let Some(week) = snapshot.and_then(|snapshot| snapshot.limit_week.as_mut()) {
@@ -256,6 +257,8 @@ pub enum ModelTier {
     Fast,
     /// Any OpenAI model (Codex's), by family rather than by price.
     OpenAi,
+    /// Any Google Gemini model (Antigravity's), by family rather than by price.
+    Gemini,
     Unknown,
 }
 
@@ -276,6 +279,14 @@ impl ModelTier {
             Self::Fast
         } else if has("gpt") || has("codex") {
             Self::OpenAi
+        } else if has("gemini")
+            || has("neon")
+            || has("carbon")
+            || has("hydrogen")
+            || has("helium")
+            || has("argon")
+        {
+            Self::Gemini
         } else {
             Self::Unknown
         }
@@ -288,6 +299,7 @@ impl ModelTier {
             Self::Standard => "Standard",
             Self::Fast => "Fast",
             Self::OpenAi => "OpenAI",
+            Self::Gemini => "Gemini",
             Self::Unknown => "Unknown",
         }
     }
@@ -471,9 +483,13 @@ pub struct Snapshot {
     pub rate_limits: Option<LimitsSnapshot>,
     /// Codex's rate limits as last seen in its rollouts (see
     /// [`crate::limits::CodexLimits`]), on the Codex and All snapshots.
-    /// `rate_limits` stays Claude Code's: under All both are shown.
+    /// `rate_limits` stays Claude Code's: under All all are shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_limits: Option<LimitsSnapshot>,
+    /// Antigravity's rate limits as captured by the status-line hook into
+    /// `agy-limits.json`, on the Antigravity and All snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_limits: Option<LimitsSnapshot>,
     /// What Claude Code's weekly meter forecasts from (see
     /// [`crate::forecast`]), on the Claude Code and All snapshots; `None`
     /// until there is a usual week to forecast from.
@@ -482,6 +498,9 @@ pub struct Snapshot {
     /// The same for Codex's weekly meter, on the Codex and All snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_weekly_forecast: Option<crate::forecast::WeeklyForecast>,
+    /// The same for Antigravity's weekly meter, on the Antigravity and All snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_weekly_forecast: Option<crate::forecast::WeeklyForecast>,
     /// The last [`HISTORY_DAYS`] calendar days, oldest first, ending today.
     /// Days with no usage are present with zeroes: a chart's x axis is time,
     /// and a missing day would close the gap it should show.
@@ -669,19 +688,22 @@ fn assemble(folded: Folded, capture: Option<&LimitsCapture>, now_ms: i64) -> Sna
         current_block: folded.current_block,
         rate_limits: fold_rate_limits(capture),
         codex_limits: None,
+        agy_limits: None,
         weekly_forecast: None,
         codex_weekly_forecast: None,
+        agy_weekly_forecast: None,
         history,
     }
 }
 
-/// The three views the provider choice picks between, built together each
-/// refresh so a switch shows at once. `codex` and `all` are `None` when no
-/// Codex home exists.
+/// The views the provider choice picks between, built together each refresh so
+/// a switch shows at once. `codex`, `agy`, and `all` are `None` when the
+/// corresponding tools are not installed.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshots {
     pub claude: Snapshot,
     pub codex: Option<Snapshot>,
+    pub agy: Option<Snapshot>,
     pub all: Option<Snapshot>,
 }
 
@@ -690,6 +712,7 @@ impl Snapshots {
         Self {
             claude: Snapshot::empty(now_ms),
             codex: None,
+            agy: None,
             all: None,
         }
     }
@@ -700,25 +723,29 @@ impl Snapshots {
         match provider {
             Provider::Claude => &self.claude,
             Provider::Codex => self.codex.as_ref().unwrap_or(&self.claude),
+            Provider::Agy => self.agy.as_ref().unwrap_or(&self.claude),
             Provider::All => self.all.as_ref().unwrap_or(&self.claude),
         }
     }
 }
 
-/// How far back All's active block looks for both stores' records. The block
+/// How far back All's active block looks for all stores' records. The block
 /// chain restarts at any idle gap over five hours, so this is exact unless the
-/// two together ran without one for this long.
+/// tools together ran without one for this long.
 const MERGED_BLOCK_LOOKBACK_MS: i64 = 48 * 60 * 60 * 1000;
 
-/// Claude Code's snapshot, and when Codex's store is given, Codex's and both
-/// merged. Each folds its own store; All merges the stores' rollups and full
-/// session summaries *before* folding, so its averages and lists are over every
-/// session rather than averaged from the two snapshots.
+/// Claude Code's snapshot, and when Codex's or Antigravity's stores are given,
+/// each of theirs and all of them merged. Each folds its own store; All merges
+/// the stores' rollups and full session summaries *before* folding, so its
+/// averages and lists are over every session rather than averaged from the
+/// individual snapshots.
 pub fn build_snapshots(
     claude: &UsageTotals,
     codex: Option<&UsageTotals>,
+    agy: Option<&UsageTotals>,
     capture: Option<&LimitsCapture>,
     codex_limits: Option<LimitsSnapshot>,
+    agy_capture: Option<&LimitsCapture>,
     now_ms: i64,
 ) -> Snapshots {
     let claude_reset = weekly_reset(
@@ -726,30 +753,63 @@ pub fn build_snapshots(
         now_ms,
     );
     let claude_folded = fold_totals(claude, now_ms, claude_reset);
-    let Some(codex) = codex else {
+    if codex.is_none() && agy.is_none() {
         return Snapshots {
             claude: assemble(claude_folded.folded, capture, now_ms),
             codex: None,
+            agy: None,
             all: None,
         };
-    };
-    let codex_reset = weekly_reset(codex_limits.and_then(|limits| limits.seven_day), now_ms);
-    let codex_folded = fold_totals(codex, now_ms, codex_reset);
+    }
 
-    let merged = merge_folded(&claude_folded, &codex_folded, &local_date(now_ms), {
+    let codex_folded = codex.map(|store| {
+        let reset = weekly_reset(codex_limits.and_then(|limits| limits.seven_day), now_ms);
+        fold_totals(store, now_ms, reset)
+    });
+    let agy_limits = fold_rate_limits(agy_capture);
+    let agy_folded = agy.map(|store| {
+        let reset = weekly_reset(agy_limits.and_then(|limits| limits.seven_day), now_ms);
+        fold_totals(store, now_ms, reset)
+    });
+
+    let mut folds: Vec<&StoreFold> = vec![&claude_folded];
+    if let Some(fold) = &codex_folded {
+        folds.push(fold);
+    }
+    if let Some(fold) = &agy_folded {
+        folds.push(fold);
+    }
+    let merged = merge_folded(&folds, &local_date(now_ms), {
         let since = now_ms - MERGED_BLOCK_LOOKBACK_MS;
         let mut entries = claude.entries_since(since);
-        entries.extend(codex.entries_since(since));
+        if let Some(codex) = codex {
+            entries.extend(codex.entries_since(since));
+        }
+        if let Some(agy) = agy {
+            entries.extend(agy.entries_since(since));
+        }
         entries.sort_by_key(|entry| entry.timestamp_ms);
         sl_usage::cache::active_block_of(&entries, now_ms).map(current_block_of)
     });
     let mut all = assemble(merged, capture, now_ms);
     all.codex_limits = codex_limits;
-    let mut codex_snapshot = assemble(codex_folded.folded, None, now_ms);
-    codex_snapshot.codex_limits = codex_limits;
+    all.agy_limits = agy_limits;
+
+    let codex_snapshot = codex_folded.map(|fold| {
+        let mut snapshot = assemble(fold.folded, None, now_ms);
+        snapshot.codex_limits = codex_limits;
+        snapshot
+    });
+    let agy_snapshot = agy_folded.map(|fold| {
+        let mut snapshot = assemble(fold.folded, None, now_ms);
+        snapshot.agy_limits = agy_limits;
+        snapshot
+    });
+
     Snapshots {
         claude: assemble(claude_folded.folded, capture, now_ms),
-        codex: Some(codex_snapshot),
+        codex: codex_snapshot,
+        agy: agy_snapshot,
         all: Some(all),
     }
 }
@@ -912,40 +972,46 @@ fn fold_totals(totals: &UsageTotals, now_ms: i64, limit_reset_ms: Option<i64>) -
     }
 }
 
-/// Two stores' folds as one: day and model rollups summed (the two never share
-/// a model name, but summing is right if they ever did), every session summary
-/// folded together, and `current_block` as given. No limit week: each store's
-/// limit keeps a week of its own.
-fn merge_folded(
-    a: &StoreFold,
-    b: &StoreFold,
-    today: &str,
-    current_block: Option<CurrentBlock>,
-) -> Folded {
-    let mut daily = a.folded.daily.clone();
-    for (date, by_model) in &b.folded.daily {
-        let day = daily.entry(date.clone()).or_default();
-        for (model, aggregate) in by_model {
-            *day.entry(model.clone()).or_default() += *aggregate;
-        }
-    }
+/// Several stores' folds as one: day and model rollups summed, every session
+/// summary folded together, and `current_block` as given. No limit week: each
+/// store's limit keeps a week of its own.
+fn merge_folded(folds: &[&StoreFold], today: &str, current_block: Option<CurrentBlock>) -> Folded {
+    let mut daily: HashMap<String, HashMap<String, ModelAggregate>> = HashMap::new();
     let mut models: HashMap<String, ModelUsage> = HashMap::new();
-    for usage in a.folded.models.iter().chain(&b.folded.models) {
-        let merged = models
-            .entry(usage.model.clone())
-            .or_insert_with(|| ModelUsage {
-                model: usage.model.clone(),
-                ..ModelUsage::default()
-            });
-        merged.cost += usage.cost;
-        merged.tokens = merged.tokens.saturating_add(usage.tokens);
-        merged.output_tokens = merged.output_tokens.saturating_add(usage.output_tokens);
-        merged.missing_pricing |= usage.missing_pricing;
+    let mut tokens = TokenTotals::default();
+    let mut total_cost = 0.0;
+    let mut record_count = 0usize;
+
+    for fold in folds {
+        for (date, by_model) in &fold.folded.daily {
+            let day = daily.entry(date.clone()).or_default();
+            for (model, aggregate) in by_model {
+                *day.entry(model.clone()).or_default() += *aggregate;
+            }
+        }
+        for usage in &fold.folded.models {
+            let merged = models
+                .entry(usage.model.clone())
+                .or_insert_with(|| ModelUsage {
+                    model: usage.model.clone(),
+                    ..ModelUsage::default()
+                });
+            merged.cost += usage.cost;
+            merged.tokens = merged.tokens.saturating_add(usage.tokens);
+            merged.output_tokens = merged.output_tokens.saturating_add(usage.output_tokens);
+            merged.missing_pricing |= usage.missing_pricing;
+        }
+        tokens.input = tokens.input.saturating_add(fold.tokens.input);
+        tokens.output = tokens.output.saturating_add(fold.tokens.output);
+        tokens.cache_write = tokens.cache_write.saturating_add(fold.tokens.cache_write);
+        tokens.cache_read = tokens.cache_read.saturating_add(fold.tokens.cache_read);
+        total_cost += fold.folded.total_cost;
+        record_count += fold.folded.record_count;
     }
+
     let models = rank_models(models.into_values().collect());
     // `fold_sessions` takes them costliest first, as one store hands them over.
-    let merged = |a: &[SessionSummary], b: &[SessionSummary]| {
-        let mut summaries: Vec<SessionSummary> = a.iter().chain(b).cloned().collect();
+    let sort_summaries = |mut summaries: Vec<SessionSummary>| {
         summaries.sort_by(|x, y| {
             y.cost
                 .partial_cmp(&x.cost)
@@ -953,35 +1019,42 @@ fn merge_folded(
         });
         summaries
     };
-    let summaries = merged(&a.summaries, &b.summaries);
+    let summaries = sort_summaries(
+        folds
+            .iter()
+            .flat_map(|fold| fold.summaries.iter().cloned())
+            .collect(),
+    );
     let lifetime = lifetimes(summaries.iter());
-    let ranged_sessions = a
-        .by_days
+    let ranged_sessions = DAY_RANGES
         .iter()
-        .zip(&b.by_days)
-        .map(|((days, a), (_, b))| RangedSessions {
-            range: Range::Days(*days),
-            stats: fold_sessions(
-                &merged(a, b),
-                &range_models(&daily, &first_day(today, *days)),
-                &lifetime,
-            ),
+        .enumerate()
+        .map(|(idx, days)| {
+            let combined = sort_summaries(
+                folds
+                    .iter()
+                    .filter_map(|fold| fold.by_days.get(idx))
+                    .flat_map(|(_, list)| list.iter().cloned())
+                    .collect(),
+            );
+            RangedSessions {
+                range: Range::Days(*days),
+                stats: fold_sessions(
+                    &combined,
+                    &range_models(&daily, &first_day(today, *days)),
+                    &lifetime,
+                ),
+            }
         })
         .collect();
-    let tokens = TokenTotals {
-        input: a.tokens.input.saturating_add(b.tokens.input),
-        output: a.tokens.output.saturating_add(b.tokens.output),
-        cache_write: a.tokens.cache_write.saturating_add(b.tokens.cache_write),
-        cache_read: a.tokens.cache_read.saturating_add(b.tokens.cache_read),
-    };
     Folded {
         daily,
         ranged_sessions,
         limit_week: None,
         token_breakdown: rank_token_breakdown(tokens),
         current_block,
-        total_cost: a.folded.total_cost + b.folded.total_cost,
-        record_count: a.folded.record_count + b.folded.record_count,
+        total_cost,
+        record_count,
         sessions: fold_sessions(&summaries, &models, &lifetime),
         models,
     }
@@ -2511,7 +2584,7 @@ mod tests {
             r#"{{"captured_at_ms": {now}, "rate_limits": {{"seven_day": {{"used_percentage": 9, "resets_at": {}}}}}}}"#,
             resets_at_ms / 1000
         ));
-        let views = build_snapshots(&claude, Some(&codex), Some(&capture), None, now);
+        let views = build_snapshots(&claude, Some(&codex), None, Some(&capture), None, None, now);
 
         let week = views.claude.limit_week.as_ref().expect("a weekly limit");
         assert_eq!(
@@ -2565,7 +2638,7 @@ mod tests {
                 forgiven_percent: 0.0,
             }),
         };
-        let views = build_snapshots(&claude, Some(&codex), None, Some(limits), now);
+        let views = build_snapshots(&claude, Some(&codex), None, None, Some(limits), None, now);
 
         let (claude_view, codex_view, all) = (
             &views.claude,
@@ -2620,8 +2693,8 @@ mod tests {
         let fixture = Fixture::new("no-codex");
         let now = now_ms();
         fixture.write_session("sess", &format!("{}\n", line(now - 60_000, "a", 1, 1)));
-        let views = build_snapshots(&fixture.totals(), None, None, None, now);
-        assert!(views.codex.is_none() && views.all.is_none());
+        let views = build_snapshots(&fixture.totals(), None, None, None, None, None, now);
+        assert!(views.codex.is_none() && views.agy.is_none() && views.all.is_none());
         for provider in crate::view_prefs::Provider::ALL {
             assert_eq!(views.select(provider).record_count, 1, "{provider:?}");
         }

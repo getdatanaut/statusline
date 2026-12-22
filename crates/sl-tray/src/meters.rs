@@ -630,15 +630,11 @@ impl FlippedView {
 const MAX_METERS: usize = 3;
 
 /// The page marks under the meters: their row, size and spacing. Each page
-/// is a tool's limits, marked with its logo: Claude Code's, then Codex's (the
-/// controller's `METER_PAGES` order).
+/// is an installed tool's limits, marked with its logo (in
+/// [`crate::tray_model::meter_pages`] order).
 const DOTS_HEIGHT: f64 = 20.0;
 const DOT_SIZE: f64 = 12.0;
 const DOT_GAP: f64 = 12.0;
-const PAGE_MARKS: [crate::view_prefs::Source; 2] = [
-    crate::view_prefs::Source::Claude,
-    crate::view_prefs::Source::Codex,
-];
 
 /// What the meters view draws of its own: the page marks.
 #[derive(Default)]
@@ -665,10 +661,14 @@ impl CanvasBehavior for MetersLook {
         let Some((pages, current)) = self.dots.get() else {
             return;
         };
+        let marks: Vec<crate::view_prefs::Source> = crate::tray_model::meter_pages()
+            .into_iter()
+            .filter_map(crate::view_prefs::Provider::source)
+            .collect();
         for (i, rect) in dot_rects(view.bounds(), pages).into_iter().enumerate() {
             let color =
                 NSColor::labelColor().colorWithAlphaComponent(if i == current { 0.9 } else { 0.3 });
-            if let Some(source) = PAGE_MARKS.get(i) {
+            if let Some(source) = marks.get(i) {
                 crate::menu_rows::draw_mark_sized(*source, rect, &color);
             } else {
                 color.setFill();

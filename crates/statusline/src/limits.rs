@@ -71,25 +71,79 @@ pub fn capture_rate_limits(cache_dir: &Path, raw: &str, now_ms: i64) {
     let Ok(payload) = serde_json::from_str::<Value>(raw) else {
         return;
     };
-    let Some(rate_limits) = payload.get("rate_limits").filter(|value| !value.is_null()) else {
+    let is_agy = payload.get("product").and_then(Value::as_str) == Some("antigravity");
+    let (file, source, owned_limits) = if is_agy {
+        let Some(converted) = agy_quota_as_rate_limits(&payload, now_ms) else {
+            return;
+        };
+        (sl_core::paths::AGY_LIMITS_FILE, "agy", converted)
+    } else {
+        let Some(rate_limits) = payload.get("rate_limits").filter(|value| !value.is_null()) else {
+            return;
+        };
+        (sl_core::paths::LIMITS_FILE, "claude", rate_limits.clone())
+    };
+    let Some(observed) = observed_at(&payload, is_agy, now_ms) else {
         return;
     };
-    let Some(observed) = observed_at(&payload, now_ms) else {
-        return;
-    };
-    let existing = sl_core::paths::read_json::<Value>(&cache_dir.join(sl_core::paths::LIMITS_FILE));
-    let (merged, observed_ms, drops) = keep_newest(rate_limits, observed, existing.as_ref());
-    let (forgiven, fell) = forgiven(&merged, existing.as_ref(), &drops, observed);
+    let existing = sl_core::paths::read_json::<Value>(&cache_dir.join(file));
+    let (merged, observed_ms, drops) = keep_newest(&owned_limits, observed, existing.as_ref());
+    let (forgiven, fell) = forgiven(&merged, existing.as_ref(), &drops, observed, source);
     let captured_at = existing
         .as_ref()
         .and_then(|capture| capture.get("captured_at_ms"))
         .and_then(Value::as_i64)
         .map_or(observed, |previous| previous.clamp(observed, now_ms));
-    write_capture(cache_dir, &merged, &observed_ms, &forgiven, captured_at);
-    let mut events = readings(&merged, &observed_ms, existing.as_ref());
+    write_capture(
+        cache_dir,
+        file,
+        &merged,
+        &observed_ms,
+        &forgiven,
+        captured_at,
+    );
+    let mut events = readings(&merged, &observed_ms, existing.as_ref(), source);
     events.extend(fell);
     let lines: Vec<String> = events.iter().filter_map(LimitEvent::to_line).collect();
     sl_core::paths::append_lines(&cache_dir.join(sl_core::paths::LIMITS_HISTORY_FILE), &lines);
+}
+
+/// Convert Antigravity's `quota` map into the `five_hour` / `seven_day` shape
+/// that [`sl_core::types::LimitsCapture`] reads, while preserving the raw
+/// `quota` object verbatim beside it. Prefers the `gemini-*` quota group so
+/// switching to a third-party model for one turn does not overwrite the
+/// Antigravity Gemini meter with another bucket.
+fn agy_quota_as_rate_limits(payload: &Value, now_ms: i64) -> Option<Value> {
+    let raw_quota = payload.get("quota").filter(|v| v.is_object())?;
+    let quota: std::collections::HashMap<String, sl_core::types::QuotaBucket> =
+        serde_json::from_value(raw_quota.clone()).ok()?;
+    let limits = sl_core::types::quota_to_rate_limits(&quota, None, now_ms)?;
+    let mut map = Map::new();
+    let window_val = |window: &sl_core::types::RateLimitWindow| -> Value {
+        let mut obj = Map::new();
+        if let Some(pct) = window.used_percentage {
+            obj.insert("used_percentage".to_owned(), pct.into());
+        }
+        if let Some(resets_at) = &window.resets_at {
+            match resets_at {
+                sl_core::types::ResetsAt::Epoch(secs) => {
+                    obj.insert("resets_at".to_owned(), (*secs).into());
+                }
+                sl_core::types::ResetsAt::Iso(iso) => {
+                    obj.insert("resets_at".to_owned(), iso.clone().into());
+                }
+            }
+        }
+        Value::Object(obj)
+    };
+    if let Some(five_hour) = &limits.five_hour {
+        map.insert("five_hour".to_owned(), window_val(five_hour));
+    }
+    if let Some(seven_day) = &limits.seven_day {
+        map.insert("seven_day".to_owned(), window_val(seven_day));
+    }
+    map.insert("quota".to_owned(), raw_quota.clone());
+    Some(Value::Object(map))
 }
 
 /// Whether the window `key` names is a weekly one, whose history is kept.
@@ -104,6 +158,7 @@ fn readings(
     merged: &Value,
     observed_ms: &Map<String, Value>,
     existing: Option<&Value>,
+    source: &str,
 ) -> Vec<LimitEvent> {
     let Some(windows) = merged.as_object() else {
         return Vec::new();
@@ -123,7 +178,7 @@ fn readings(
                     && window_used(kept).is_some_and(|was| (was - used).abs() < 0.5)
             });
             (!same).then(|| LimitEvent {
-                source: "claude".to_owned(),
+                source: source.to_owned(),
                 window: key.clone(),
                 resets_at_ms,
                 at_ms,
@@ -140,7 +195,7 @@ fn readings(
 /// `None` for one whose transcript has no response to date it by: a reading
 /// that cannot be dated is not captured, since dated by anything else -- the
 /// transcript's last write, say -- an old one passes for new.
-fn observed_at(payload: &Value, now_ms: i64) -> Option<i64> {
+fn observed_at(payload: &Value, is_agy: bool, now_ms: i64) -> Option<i64> {
     let Some(path) = payload
         .get("transcript_path")
         .and_then(Value::as_str)
@@ -148,7 +203,7 @@ fn observed_at(payload: &Value, now_ms: i64) -> Option<i64> {
     else {
         return Some(now_ms);
     };
-    match last_response_ms(Path::new(path)) {
+    match last_response_ms(Path::new(path), is_agy) {
         Ok(heard) => heard.map(|ms| ms.min(now_ms)),
         Err(_) => Some(now_ms),
     }
@@ -165,12 +220,12 @@ const BLOCK_BYTES: u64 = 256 * 1024;
 const BACK_BYTES: u64 = 32 * BLOCK_BYTES;
 
 /// When the transcript at `path` last recorded an API response: its last
-/// `assistant` line's `timestamp`. A synthetic one (an interruption, a
-/// local error) heard nothing from the API and is passed over. `Ok(None)` for
-/// a transcript with none in its last [`BACK_BYTES`]; an error for one that
-/// cannot be read.
-fn last_response_ms(path: &Path) -> std::io::Result<Option<i64>> {
-    last_response_within(path, BACK_BYTES)
+/// `assistant` line's `timestamp` (or `PLANNER_RESPONSE` line's `created_at`
+/// for Antigravity). A synthetic one (an interruption, a local error) heard
+/// nothing from the API and is passed over. `Ok(None)` for a transcript with
+/// none in its last [`BACK_BYTES`]; an error for one that cannot be read.
+fn last_response_ms(path: &Path, is_agy: bool) -> std::io::Result<Option<i64>> {
+    last_response_within(path, BACK_BYTES, is_agy)
 }
 
 /// [`last_response_ms`], looking no further back than `back` bytes: read a
@@ -179,7 +234,7 @@ fn last_response_ms(path: &Path) -> std::io::Result<Option<i64>> {
 /// A line is carried whole however long it is -- a response with a large
 /// tool input runs past a block -- since passing over it would find an older
 /// response instead; `back` bounds it.
-fn last_response_within(path: &Path, back: u64) -> std::io::Result<Option<i64>> {
+fn last_response_within(path: &Path, back: u64, is_agy: bool) -> std::io::Result<Option<i64>> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let floor = size.saturating_sub(back);
@@ -201,7 +256,12 @@ fn last_response_within(path: &Path, back: u64) -> std::io::Result<Option<i64>> 
                 .position(|byte| *byte == b'\n')
                 .map_or(block.len(), |at| at + 1)
         };
-        if let Some(at) = last_response_in(&block[start..]) {
+        let found = if is_agy {
+            last_agy_response_in(&block[start..])
+        } else {
+            last_response_in(&block[start..])
+        };
+        if let Some(at) = found {
             return Ok(Some(at));
         }
         block.truncate(start);
@@ -209,6 +269,22 @@ fn last_response_within(path: &Path, back: u64) -> std::io::Result<Option<i64>> 
         end = from;
     }
     Ok(None)
+}
+
+/// The last API response among whole Antigravity JSONL `lines`.
+fn last_agy_response_in(lines: &[u8]) -> Option<i64> {
+    lines
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .filter(|line| line.windows(18).any(|w| w == b"\"PLANNER_RESPONSE\""))
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .filter(|line| {
+            line.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+                && line.get("source").and_then(Value::as_str) == Some("MODEL")
+        })
+        .find_map(|line| {
+            sl_core::format::parse_iso8601_to_epoch_ms(line.get("created_at")?.as_str()?)
+        })
 }
 
 /// The last API response among whole JSONL `lines`: see [`last_response_ms`].
@@ -335,6 +411,7 @@ fn forgiven(
     existing: Option<&Value>,
     drops: &[Drop],
     at_ms: i64,
+    source: &str,
 ) -> (Map<String, Value>, Vec<LimitEvent>) {
     let mut out = Map::new();
     let mut fell = Vec::new();
@@ -367,7 +444,7 @@ fn forgiven(
                 list.push((drop.before, drop.after));
                 if is_weekly(key) {
                     fell.push(LimitEvent {
-                        source: "claude".to_owned(),
+                        source: source.to_owned(),
                         window: key.clone(),
                         resets_at_ms: reset,
                         at_ms,
@@ -395,6 +472,7 @@ fn forgiven(
 /// schedule and must never catch a half-written one.
 fn write_capture(
     cache_dir: &Path,
+    file: &str,
     rate_limits: &Value,
     observed_ms: &Map<String, Value>,
     forgiven: &Map<String, Value>,
@@ -404,7 +482,7 @@ fn write_capture(
     // `sl_core::types::LimitsCapture`; `capture_round_trips_through_the_readers_view`
     // below is what keeps the two ends agreeing.
     let capture = serde_json::json!({ "captured_at_ms": now_ms, "rate_limits": rate_limits, "observed_ms": observed_ms, "forgiven": forgiven });
-    sl_core::paths::write_json_atomic(&cache_dir.join(sl_core::paths::LIMITS_FILE), &capture);
+    sl_core::paths::write_json_atomic(&cache_dir.join(file), &capture);
 }
 
 #[cfg(test)]
@@ -698,7 +776,7 @@ mod tests {
             ANSWERED,
         );
         assert_eq!(
-            last_response_ms(&path).unwrap(),
+            last_response_ms(&path, false).unwrap(),
             Some(ANSWERED - 600 * MINUTE)
         );
         // And within the tail, the last of several.
@@ -713,7 +791,10 @@ mod tests {
             ],
             ANSWERED,
         );
-        assert_eq!(last_response_ms(&path).unwrap(), Some(ANSWERED - MINUTE));
+        assert_eq!(
+            last_response_ms(&path, false).unwrap(),
+            Some(ANSWERED - MINUTE)
+        );
     }
 
     #[test]
@@ -737,7 +818,10 @@ mod tests {
             ],
             ANSWERED,
         );
-        assert_eq!(last_response_ms(&path).unwrap(), Some(ANSWERED - MINUTE));
+        assert_eq!(
+            last_response_ms(&path, false).unwrap(),
+            Some(ANSWERED - MINUTE)
+        );
     }
 
     #[test]
@@ -752,12 +836,12 @@ mod tests {
             ANSWERED,
         );
         assert_eq!(
-            last_response_within(&path, 2 * BLOCK_BYTES).unwrap(),
+            last_response_within(&path, 2 * BLOCK_BYTES, false).unwrap(),
             None,
             "the response is past two blocks back"
         );
         assert_eq!(
-            last_response_within(&path, 3 * BLOCK_BYTES).unwrap(),
+            last_response_within(&path, 3 * BLOCK_BYTES, false).unwrap(),
             Some(ANSWERED - 600 * MINUTE)
         );
     }
@@ -786,7 +870,7 @@ mod tests {
             ],
             ANSWERED + 2 * MINUTE,
         );
-        assert_eq!(last_response_ms(&unanswered).unwrap(), None);
+        assert_eq!(last_response_ms(&unanswered, false).unwrap(), None);
         capture_rate_limits(
             &dir,
             &from_session(&unanswered, 1.0, 1_000, 2.0, 9_000),
@@ -1181,5 +1265,88 @@ mod tests {
             read_file(&blocked).is_none(),
             "a blocked write is a no-op, not a panic"
         );
+    }
+
+    #[test]
+    fn agy_quota_captures_to_its_own_file_dated_by_planner_response() {
+        let (dir_guard, dir) = temp_dir();
+        let transcript = transcript_of(
+            &dir_guard,
+            "agy-transcript.jsonl",
+            &[
+                format!(
+                    r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"{}"}}"#,
+                    iso(ANSWERED - 2 * MINUTE)
+                ),
+                format!(
+                    r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"{}","model":"gemini-4-neon-high","input_tokens":100,"output_tokens":20}}"#,
+                    iso(ANSWERED)
+                ),
+                format!(
+                    r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"{}"}}"#,
+                    iso(ANSWERED + MINUTE)
+                ),
+            ],
+            ANSWERED + MINUTE,
+        );
+        let agy_payload = serde_json::json!({
+            "product": "antigravity",
+            "transcript_path": transcript.to_str().unwrap(),
+            "quota": {
+                "gemini-5h": {
+                    "remaining_fraction": 0.85,
+                    "reset_time": "2026-12-22T19:36:05Z"
+                },
+                "gemini-weekly": {
+                    "remaining_fraction": 0.62,
+                    "reset_time": "2026-12-29T14:36:05Z"
+                },
+                "3p-5h": {
+                    "remaining_fraction": 1.0
+                }
+            }
+        })
+        .to_string();
+        capture_rate_limits(&dir, &agy_payload, ANSWERED + 2 * MINUTE);
+
+        assert!(
+            read_file(&dir).is_none(),
+            "Claude Code's limits.json is untouched"
+        );
+        let agy_text = fs::read_to_string(dir.join(sl_core::paths::AGY_LIMITS_FILE))
+            .expect("agy-limits.json is written");
+        let capture: LimitsCapture = serde_json::from_str(&agy_text).expect("reader parses");
+        assert_eq!(
+            capture.captured_at_ms,
+            Some(ANSWERED),
+            "dated by PLANNER_RESPONSE, not GENERIC or render"
+        );
+        let limits = capture.rate_limits.expect("rate_limits");
+        assert!(
+            (limits
+                .five_hour
+                .expect("five_hour")
+                .used_percentage
+                .unwrap()
+                - 15.0)
+                .abs()
+                < 1e-6,
+            "1 - 0.85 = 15%"
+        );
+        assert!(
+            (limits
+                .seven_day
+                .expect("seven_day")
+                .used_percentage
+                .unwrap()
+                - 38.0)
+                .abs()
+                < 1e-6,
+            "1 - 0.62 = 38%"
+        );
+        let events = history(&dir);
+        assert_eq!(events.len(), 1, "one weekly reading in history");
+        assert_eq!(events[0].source, "agy");
+        assert_eq!(events[0].window, "seven_day");
     }
 }

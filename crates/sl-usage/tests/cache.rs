@@ -3118,3 +3118,48 @@ fn sessions_can_be_totalled_over_a_range_of_days_or_since_a_moment() {
     );
     assert!(totals.since(ms(late) + 60_000).sessions.is_empty());
 }
+
+#[test]
+fn an_agy_store_reads_incrementally_and_shares_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let agy_home = dir.path().join("agy");
+    let conv = "ec5635fc-5791-4556-b2e2-b70e0e7a235a";
+    let logs = agy_home.join(format!("brain/{conv}/.system_generated/logs"));
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(agy_home.join("cache")).unwrap();
+    fs::write(
+        agy_home.join("cache/conversation_metadata.json"),
+        format!(
+            r#"{{"conversations":{{"{conv}":{{"summary":{{"WorkspaceURIs":["file:///Users/marc/dev/statusline"]}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let transcript = logs.join("transcript.jsonl");
+    let step1 = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T14:36:32Z","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":20000,"output_tokens":500}"#;
+    write_lines(&transcript, &[step1.to_owned()]);
+
+    let claude = UsageTotals::empty_for(&store_dir, sl_usage::Source::Claude);
+    let mut agy = UsageTotals::empty_beside(&claude, sl_usage::Source::Agy);
+    let files = sl_usage::agy::agy_files(&agy_home);
+    agy.refresh_files(&files, pricing(), RefreshMode::Incremental);
+    assert_eq!(agy.record_count(), 1);
+    assert_eq!(claude.record_count(), 0, "other source stays empty");
+    let summaries = agy.session_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].project_path, "/Users/marc/dev/statusline");
+
+    // Incremental append reads only the new bytes.
+    let step2 = r#"{"step_index":6,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T14:37:00Z","model":"gemini-4-neon-medium","input_tokens":5000,"cache_read_tokens":30000,"output_tokens":200}"#;
+    append(&transcript, format!("{step2}\n").as_bytes());
+    agy.refresh_files(&files, pricing(), RefreshMode::Incremental);
+    assert_eq!(agy.record_count(), 2);
+    assert_eq!(
+        agy.last_refresh().bytes_read,
+        (step2.len() + 1) as u64,
+        "only the appended line was read"
+    );
+    let totals = agy.model_totals();
+    assert_eq!(totals.len(), 1, "effort levels roll up under one model");
+    assert!(totals.contains_key("gemini-4-neon"));
+}

@@ -240,11 +240,11 @@ pub fn wrap_segments(segments: &[String], width: Option<usize>) -> Vec<String> {
 pub fn render_segments(payload: &StatusPayload, inputs: &RenderInputs) -> Vec<String> {
     let mut parts = Vec::new();
 
-    let rate_limits = payload.rate_limits.as_ref();
+    let rate_limits = payload.effective_rate_limits(inputs.now_ms);
     if inputs.shows("session")
         && let Some(session) = rate_limit_segment(
             "Session",
-            rate_limits.and_then(|r| r.five_hour.as_ref()),
+            rate_limits.as_ref().and_then(|r| r.five_hour.as_ref()),
             inputs.now_ms,
         )
     {
@@ -253,7 +253,7 @@ pub fn render_segments(payload: &StatusPayload, inputs: &RenderInputs) -> Vec<St
     if inputs.shows("weekly")
         && let Some(weekly) = rate_limit_segment(
             "Weekly",
-            rate_limits.and_then(|r| r.seven_day.as_ref()),
+            rate_limits.as_ref().and_then(|r| r.seven_day.as_ref()),
             inputs.now_ms,
         )
     {
@@ -273,7 +273,7 @@ pub fn render_segments(payload: &StatusPayload, inputs: &RenderInputs) -> Vec<St
     }
 
     if inputs.shows("cost")
-        && let Some(cost) = payload.cost.as_ref().and_then(|c| c.total_cost_usd)
+        && let Some(cost) = payload.cost.as_ref().and_then(sl_core::types::Cost::usd)
     {
         parts.push(colored(&sl_core::format::money(cost), WHITE));
     }
@@ -370,13 +370,17 @@ pub fn context_use(
     auto_compact_window: Option<i64>,
 ) -> Option<(f64, Option<(i64, i64)>)> {
     let ctx = payload.context_window.as_ref()?;
-    if let (Some(window_size), Some(input)) = (ctx.context_window_size, ctx.total_input_tokens) {
+    if let (Some(window_size), Some(input)) = (
+        ctx.context_window_size.filter(|&w| w > 0),
+        ctx.total_input_tokens,
+    ) {
         let limit = effective_context_limit(window_size, auto_compact_window);
         let used = input + ctx.total_output_tokens.unwrap_or(0);
         return Some(((used as f64 / limit as f64) * 100.0, Some((used, limit))));
     }
-    // Early in a session the token fields can be null; fall back to the
-    // payload's own percentage (relative to the full model window).
+    // Early in a session the token fields can be null (or Antigravity reports
+    // `context_window_size: 0` when unknown); fall back to the payload's own
+    // percentage (relative to the full model window).
     ctx.used_percentage.map(|pct| (pct, None))
 }
 
@@ -454,12 +458,21 @@ fn api_share_segment(payload: &StatusPayload) -> Option<String> {
     ))
 }
 
+fn effort_level(payload: &StatusPayload) -> Option<&str> {
+    payload
+        .effort
+        .as_ref()
+        .and_then(|e| e.level.as_deref())
+        .or_else(|| payload.model.as_ref().and_then(|m| m.effort.as_deref()))
+        .filter(|level| !level.is_empty())
+}
+
 fn effort_marker(payload: &StatusPayload) -> String {
-    let Some(level) = payload.effort.as_ref().and_then(|e| e.level.as_deref()) else {
+    let Some(level) = effort_level(payload) else {
         return String::new();
     };
-    if level == "xhigh" {
-        format!(" {}", colored("⚡xhigh", YELLOW))
+    if matches!(level, "xhigh" | "max") {
+        format!(" {}", colored(&format!("⚡{level}"), YELLOW))
     } else {
         format!(" {}", dimmed(&format!("⚡{level}")))
     }
@@ -476,14 +489,33 @@ fn tools_segment(state: Option<&SessionState>, now_ms: i64) -> Option<String> {
 }
 
 fn model_name(payload: &StatusPayload) -> Option<String> {
-    if let Some(display) = payload
+    let raw = if let Some(display) = payload
         .model
         .as_ref()
         .and_then(|m| m.display_name.as_deref())
     {
-        return Some(strip_claude_prefix(display));
+        strip_claude_prefix(display)
+    } else {
+        payload.model.as_ref().and_then(|m| m.id.clone())?
+    };
+    // Antigravity includes the effort level in `display_name` (e.g.
+    // `Gemini Neon (High)`) alongside `model.effort`; drop the redundant
+    // parenthetical when `effort_marker` prints it.
+    if let Some(level) = effort_level(payload) {
+        return Some(strip_trailing_effort(&raw, level));
     }
-    payload.model.as_ref().and_then(|m| m.id.clone())
+    Some(raw)
+}
+
+fn strip_trailing_effort(name: &str, level: &str) -> String {
+    if let Some(open) = name.rfind(" (")
+        && let Some(inner) = name.get(open + 2..).and_then(|rest| rest.strip_suffix(')'))
+        && inner.eq_ignore_ascii_case(level)
+        && let Some(prefix) = name.get(..open)
+    {
+        return prefix.to_owned();
+    }
+    name.to_owned()
 }
 
 fn strip_claude_prefix(s: &str) -> String {
