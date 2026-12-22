@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aggregate;
+pub mod agy;
 pub mod cache;
 pub mod codex;
 pub mod dedupe;

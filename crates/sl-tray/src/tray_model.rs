@@ -307,16 +307,20 @@ pub(crate) fn codex_window_model(
     )
 }
 
-/// The tools the meters' page dots switch between, in order.
-pub(crate) const METER_PAGES: [Provider; 2] = [Provider::Claude, Provider::Codex];
+/// The tools the meters' page dots switch between, in order: every installed
+/// provider (Claude Code, plus Codex and/or Antigravity when present).
+pub(crate) fn meter_pages() -> Vec<Provider> {
+    view_prefs::available_meter_providers()
+}
 
-/// The page dots under the meters, `(pages, current)`: only when Codex is
-/// installed, so there is another page to turn to.
+/// The page dots under the meters, `(pages, current)`: only when more than
+/// one tool is installed, so there is another page to turn to.
 pub(crate) fn meter_dots(provider: Provider) -> Option<(usize, usize)> {
-    view_prefs::codex_available().then(|| {
+    let pages = meter_pages();
+    (pages.len() > 1).then(|| {
         (
-            METER_PAGES.len(),
-            METER_PAGES.iter().position(|p| *p == provider).unwrap_or(0),
+            pages.len(),
+            pages.iter().position(|p| *p == provider).unwrap_or(0),
         )
     })
 }
@@ -325,8 +329,9 @@ pub(crate) fn meter_dots(provider: Provider) -> Option<(usize, usize)> {
 /// something to say about the readings themselves.
 ///
 /// Claude Code: its session and weekly windows, the spend under the session.
-/// Codex: its windows as last seen in its rollouts. All: Claude Code's two and
-/// Codex's, named `Codex` -- the spend, over both, under Claude's session.
+/// Codex: its windows as last seen in its rollouts. Antigravity: its session
+/// and weekly windows as captured by `statusline`. All: all installed tools'
+/// windows -- the spend, over all, under Claude's session.
 pub(crate) fn limit_models(
     snapshot: &Snapshot,
     provider: Provider,
@@ -446,6 +451,56 @@ pub(crate) fn limit_models(
             }
         }
     }
+    if provider.shows(Source::Agy) {
+        let all = provider == Provider::All;
+        match snapshot.agy_limits.as_ref() {
+            None if !all => notes.push(
+                "Antigravity limits: no capture yet — configure statusline in agy".to_owned(),
+            ),
+            None => {}
+            Some(limits) => {
+                let stale = predictions::capture_is_stale(limits.captured_at_ms, now);
+                let first = slots.len();
+                if let Some(window) = limits.five_hour {
+                    slots.push(MeterSlot {
+                        name: if all { "Antigravity" } else { "Session" }.into(),
+                        span: "5h".into(),
+                        model: window_model(
+                            &window,
+                            predictions::SESSION_WINDOW_MS,
+                            None,
+                            None,
+                            now,
+                        ),
+                        dimmed: stale,
+                    });
+                }
+                if let Some(window) = limits.seven_day {
+                    slots.push(MeterSlot {
+                        name: if all { "Antigravity" } else { "Weekly" }.into(),
+                        span: "7d".into(),
+                        model: window_model(
+                            &window,
+                            predictions::WEEKLY_WINDOW_MS,
+                            snapshot.agy_weekly_forecast.as_ref(),
+                            None,
+                            now,
+                        ),
+                        dimmed: stale,
+                    });
+                }
+                if !all && let Some(slot) = slots.get_mut(first) {
+                    slot.model.spend = spend_line(block, now).filter(|_| show_spend);
+                }
+                if !all && stale {
+                    notes.push(format!(
+                        "Limits data {} old — stale",
+                        sl_core::format::fmt_elapsed(now.saturating_sub(limits.captured_at_ms))
+                    ));
+                }
+            }
+        }
+    }
     let note = (!notes.is_empty()).then(|| notes.join(" · "));
     (slots, note)
 }
@@ -560,7 +615,26 @@ pub(crate) fn bar_meter(
             }
         })
         .flatten();
-    [claude, codex]
+    let agy = provider
+        .shows(Source::Agy)
+        .then(|| {
+            let limits = snapshot.agy_limits?;
+            let five = session(limits.five_hour, predictions::SESSION_WINDOW_MS);
+            let seven = limits.seven_day.map(|w| {
+                (
+                    w,
+                    predictions::WEEKLY_WINDOW_MS,
+                    snapshot.agy_weekly_forecast.as_ref(),
+                )
+            });
+            match window {
+                BarWindow::Auto => five.or(seven),
+                BarWindow::Session => five,
+                BarWindow::Weekly => seven,
+            }
+        })
+        .flatten();
+    [claude, codex, agy]
         .into_iter()
         .flatten()
         .map(|(window, length, forecast)| window_meter(window, length, forecast, now))

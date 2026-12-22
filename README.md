@@ -1,7 +1,8 @@
 # statusline
 
-A fast status line for Claude Code, and a macOS menu bar tray for Claude Code
-and Codex usage and sessions, written in Rust.
+A fast status line for Claude Code and Antigravity CLI (`agy`), and a macOS menu
+bar tray for Claude Code, Codex, and Antigravity usage and sessions, written in
+Rust.
 
 ```
 Session ⠦⠤⠤⠤⠤⠤ 3% 4h 34m | Weekly ⠿⠿⠷⠤⠤⠤ 45% 13h 14m | Context ⠶⠤⠤⠤⠤⠤ 46.1k/600k | cache 18k hit / 2k miss | $1.85 | Fable 5 | [-] 12 tools 5m | +4 -1
@@ -99,6 +100,35 @@ cargo install --path crates/statusline   # -> ~/.cargo/bin/statusline
     "PostToolUse": [
       {
         "matcher": "",
+        "hooks": [
+          { "type": "command", "command": "/Users/<you>/.cargo/bin/statusline --hook" }
+        ]
+      }
+    ]
+  }
+}
+```
+
+To also use the status line in Antigravity CLI (`agy`), point
+`~/.gemini/antigravity-cli/settings.json` at the same binary (and optionally
+register a `PostToolUse` hook in `~/.gemini/config/hooks.json` for the tools
+segment):
+
+```json
+{
+  "statusLine": {
+    "type": "command",
+    "command": "/Users/<you>/.cargo/bin/statusline"
+  }
+}
+```
+
+```json
+{
+  "statusline": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
         "hooks": [
           { "type": "command", "command": "/Users/<you>/.cargo/bin/statusline --hook" }
         ]
@@ -459,9 +489,38 @@ Everything is read from `~/.codex` without changing it:
   **Copy resume command** gives `codex resume <id>`.
 
 ```sh
-statusline-tray --dump-snapshot codex   # or all; claude is the default
+statusline-tray --dump-snapshot codex   # or agy, all; claude is the default
 statusline-tray --dump-codex-sessions   # the open Codex threads as detected, and exit
+statusline-tray --dump-agy-sessions     # the open Antigravity conversations as detected, and exit
 ```
+
+### Antigravity (`agy`)
+
+When Google's Antigravity CLI is installed (`$AGY_DATA_DIR`, else
+`~/.gemini/antigravity-cli`), the tray shows it beside Claude Code and Codex:
+
+- Open, closed and stacked sessions are listed together, each row and card
+  carrying a Gemini sparkle mark beside its right-hand text.
+- The meters' page switcher and the Stats window's toolbar add **Antigravity**
+  (and **All** includes its spend).
+
+Everything is read from `~/.gemini/antigravity-cli` and `~/.cache/statusline`
+without network calls:
+
+- **Spend.** Each `PLANNER_RESPONSE` in
+  `brain/<uuid>/.system_generated/logs/transcript.jsonl` is read incrementally
+  into the same `usage.sqlite` and priced against the embedded catalogs (with
+  effort suffixes stripped so effort levels of one model roll up together).
+- **Limits.** Just like Claude Code, when `statusline` is configured as `agy`'s
+  `statusLine` command it captures `agy`'s `quota` payload to
+  `$XDG_CACHE_HOME/statusline/agy-limits.json` (dated by the transcript's last
+  `PLANNER_RESPONSE`) and appends weekly readings and early resets to
+  `limits-history.jsonl` for forecasting and the Stats chart.
+- **Open sessions.** Active conversations hold `presence/<uuid>.lock`, found
+  with one batched `lsof`, paired with `conversation_summaries.db` and
+  `cache/conversation_metadata.json` for title, workspace directory, and
+  running/idle state. Subagents and empty conversations are left out. A closed
+  Antigravity session's **Copy resume command** gives `agy --resume <id>`.
 
 ## Development
 

@@ -41,11 +41,16 @@ impl Scratch {
         std::fs::create_dir_all(self_config_dir(&base).join("projects")).unwrap();
         std::fs::create_dir_all(self_cache_dir(&base)).unwrap();
         std::fs::create_dir_all(self_codex_home(&base).join("sessions")).unwrap();
+        std::fs::create_dir_all(self_agy_home(&base).join("brain")).unwrap();
         Self { base }
     }
 
     fn codex_home(&self) -> PathBuf {
         self_codex_home(&self.base)
+    }
+
+    fn agy_home(&self) -> PathBuf {
+        self_agy_home(&self.base)
     }
 
     fn config_dir(&self) -> PathBuf {
@@ -69,6 +74,10 @@ fn self_codex_home(base: &Path) -> PathBuf {
     base.join("codex-home")
 }
 
+fn self_agy_home(base: &Path) -> PathBuf {
+    base.join("agy-home")
+}
+
 impl Drop for Scratch {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.base).ok();
@@ -79,8 +88,10 @@ fn tray_command(scratch: &Scratch) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_statusline-tray"));
     command.env("CLAUDE_CONFIG_DIR", scratch.config_dir());
     command.env("XDG_CACHE_HOME", scratch.cache_dir());
-    // An empty scratch Codex home: never the real `~/.codex`.
+    // An empty scratch Codex and Antigravity home: never the real `~/.codex`
+    // or `~/.gemini/antigravity-cli`.
     command.env("CODEX_HOME", scratch.codex_home());
+    command.env("AGY_DATA_DIR", scratch.agy_home());
     // Discovery falls back to `$XDG_CONFIG_HOME/claude` and `~/.claude` only
     // when `CLAUDE_CONFIG_DIR` is unset; setting it above is already
     // exclusive, but clearing this too removes any doubt this run could ever
@@ -272,4 +283,76 @@ fn dump_snapshot_codex_without_a_codex_home_says_so_and_fails() {
         .expect("the binary should run");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("no Codex home"));
+}
+
+#[test]
+fn dump_snapshot_agy_reads_the_scratch_agy_home_and_limits() {
+    let scratch = Scratch::new("agy");
+    let conv = "ec5635fc-5791-4556-b2e2-b70e0e7a235a";
+    let logs = scratch
+        .agy_home()
+        .join(format!("brain/{conv}/.system_generated/logs"));
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::create_dir_all(scratch.agy_home().join("cache")).unwrap();
+    std::fs::write(
+        scratch.agy_home().join("cache/conversation_metadata.json"),
+        format!(
+            r#"{{"conversations":{{"{conv}":{{"summary":{{"WorkspaceURIs":["file:///repo/agy"]}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        logs.join("transcript.jsonl"),
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-22T14:36:32Z","model":"gemini-4-neon-high","input_tokens":10000,"cache_read_tokens":20000,"output_tokens":500}
+"#,
+    )
+    .unwrap();
+    let agy_limits = scratch
+        .cache_dir()
+        .join("statusline")
+        .join("agy-limits.json");
+    std::fs::create_dir_all(agy_limits.parent().unwrap()).unwrap();
+    std::fs::write(
+        &agy_limits,
+        r#"{"captured_at_ms": 1788200392112,
+            "rate_limits": {"five_hour": {"used_percentage": 14.0, "resets_at": "2026-12-22T19:36:05Z"},
+                            "seven_day": {"used_percentage": 22.0, "resets_at": "2026-12-29T14:36:05Z"}}}"#,
+    )
+    .unwrap();
+
+    let dump = |provider: &str| {
+        let output = tray_command(&scratch)
+            .args(["--dump-snapshot", provider])
+            .output()
+            .expect("the binary should run");
+        assert!(
+            output.status.success(),
+            "{provider}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).expect("one JSON document")
+    };
+    let agy = dump("agy");
+    assert_eq!(agy["recordCount"].as_u64(), Some(1));
+    assert_eq!(agy["models"][0]["model"].as_str(), Some("gemini-4-neon"));
+    assert_eq!(
+        agy["agyLimits"]["fiveHour"]["usedPercent"].as_f64(),
+        Some(14.0)
+    );
+    assert_eq!(
+        agy["agyLimits"]["sevenDay"]["usedPercent"].as_f64(),
+        Some(22.0)
+    );
+    let all = dump("all");
+    assert_eq!(all["recordCount"].as_u64(), Some(1));
+    assert_eq!(dump("claude")["recordCount"].as_u64(), Some(0));
+
+    let missing = scratch.base.join("no-such-agy-home");
+    let fail = tray_command(&scratch)
+        .env("AGY_DATA_DIR", &missing)
+        .args(["--dump-snapshot", "agy"])
+        .output()
+        .expect("the binary should run");
+    assert!(!fail.status.success());
+    assert!(String::from_utf8_lossy(&fail.stderr).contains("no Antigravity data dir"));
 }

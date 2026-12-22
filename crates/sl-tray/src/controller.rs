@@ -81,8 +81,8 @@ use crate::stacks::{EntrySession, EntryState, StackEntry, StackView};
 use crate::stats::StatsWindow;
 use crate::sticky::{Remembered, Sticky};
 use crate::tray_model::{
-    BarMeter, METER_PAGES, bar_meter, closed_fold, closed_header, closed_row, footer_text,
-    header_content, limit_models, meter_dots, stack_mark, stack_row, window_model,
+    BarMeter, bar_meter, closed_fold, closed_header, closed_row, footer_text, header_content,
+    limit_models, meter_dots, meter_pages, stack_mark, stack_row, window_model,
 };
 use crate::view_prefs::{
     self, BarWindow, ColdMode, Layout, MeterStyle, Provider, SortOrder, Source, Tuning,
@@ -1313,6 +1313,8 @@ pub struct Ivars {
     menu_open: Cell<bool>,
     /// The rate-limit capture, read between refreshes when it changes.
     capture: RefCell<crate::limits::CaptureWatch>,
+    /// Antigravity's rate-limit capture, read between refreshes when it changes.
+    agy_capture: RefCell<crate::limits::CaptureWatch>,
     /// The Settings window, built the first time the gear is clicked.
     settings: RefCell<Option<SettingsWindow>>,
     /// The Closed Sessions window, built the first time it is asked for.
@@ -1633,7 +1635,7 @@ impl BarController {
                     self.mtm(),
                     &snapshot,
                     provider,
-                    view_prefs::codex_available(),
+                    view_prefs::available_stats_providers(),
                 )
             })
             .show(&snapshot, provider);
@@ -1713,12 +1715,13 @@ impl BarController {
         self.apply_layout(layout);
     }
 
-    /// The Stats window's toolbar: whose spend it shows, by its segment in
-    /// `Provider::ALL`.
+    /// The Stats window's toolbar: whose spend it shows, by its segment in the
+    /// window's provider list.
     fn stats_provider(&self, sender: &AnyObject) {
+        let available = view_prefs::available_stats_providers();
         let Some(provider) = usize::try_from(sl_macos::action::selected_segment(sender))
             .ok()
-            .and_then(|i| Provider::ALL.get(i).copied())
+            .and_then(|i| available.get(i).copied())
         else {
             return;
         };
@@ -1733,9 +1736,10 @@ impl BarController {
     /// A click on one of the meters' page marks: show that page's tool's
     /// limits, there and on the glyph. The menu or popover stays open.
     fn show_meter_page(&self, sender: &AnyObject) {
+        let pages = meter_pages();
         let Some(provider) = usize::try_from(sl_macos::action::tag(sender))
             .ok()
-            .and_then(|page| METER_PAGES.get(page).copied())
+            .and_then(|page| pages.get(page).copied())
         else {
             return;
         };
@@ -2103,6 +2107,9 @@ impl BarController {
                 capture: RefCell::new(crate::limits::CaptureWatch::new(
                     sl_core::paths::limits_path(),
                 )),
+                agy_capture: RefCell::new(crate::limits::CaptureWatch::new(
+                    sl_core::paths::agy_limits_path(),
+                )),
                 settings: RefCell::new(None),
                 closed_window: RefCell::new(None),
                 outbox: Outbox::default(),
@@ -2462,18 +2469,25 @@ impl BarController {
         }
     }
 
-    /// The latest snapshot for `provider`, with the rate-limit capture as of
+    /// The latest snapshot for `provider`, with the rate-limit captures as of
     /// now rather than as of the last refresh (Codex's limits are its own).
     fn snapshot(&self, provider: view_prefs::Provider) -> crate::snapshot::Snapshot {
         let mut snapshot = crate::latest::get(&self.ivars().shared)
             .select(provider)
             .clone();
-        if provider != view_prefs::Provider::Codex {
+        if provider.shows(Source::Claude) {
             snapshot.rate_limits = self
                 .ivars()
                 .capture
                 .borrow_mut()
                 .fresher(snapshot.rate_limits);
+        }
+        if provider.shows(Source::Agy) {
+            snapshot.agy_limits = self
+                .ivars()
+                .agy_capture
+                .borrow_mut()
+                .fresher(snapshot.agy_limits);
         }
         snapshot
     }
@@ -3077,7 +3091,8 @@ fn bar_image(icon: BarIcon) -> Retained<NSImage> {
     let who = match icon.provider {
         Provider::Claude => "Claude Code",
         Provider::Codex => "Codex",
-        Provider::All => "Claude Code and Codex",
+        Provider::Agy => "Antigravity",
+        Provider::All => "All tools",
     };
     let description = format!("{who}: {doing}");
     let alpha = if state == BarState::NoSessions {

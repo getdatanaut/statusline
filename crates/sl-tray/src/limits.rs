@@ -77,6 +77,11 @@ pub fn load_capture() -> Option<LimitsCapture> {
     read_capture(&sl_core::paths::limits_path())
 }
 
+/// Antigravity's capture at [`sl_core::paths::agy_limits_path`], or `None`.
+pub fn load_agy_capture() -> Option<LimitsCapture> {
+    read_capture(&sl_core::paths::agy_limits_path())
+}
+
 /// [`load_capture`] against an explicit path, which is what the tests use.
 pub fn read_capture(path: &Path) -> Option<LimitsCapture> {
     let contents = std::fs::read_to_string(path).ok()?;

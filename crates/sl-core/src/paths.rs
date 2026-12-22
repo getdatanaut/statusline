@@ -18,6 +18,10 @@ use serde::de::DeserializeOwned;
 /// under [`cache_dir`]. See [`crate::types::LimitsCapture`] for its contents.
 pub const LIMITS_FILE: &str = "limits.json";
 
+/// The file the status-line hook writes Antigravity's rate-limit capture to,
+/// under [`cache_dir`], in the same [`crate::types::LimitsCapture`] shape.
+pub const AGY_LIMITS_FILE: &str = "agy-limits.json";
+
 /// The directory, under [`cache_dir`], the status line writes each session's
 /// context use to for the tray: `context/<session id>.json`. See
 /// [`crate::types::ContextCapture`].
@@ -81,6 +85,12 @@ pub fn cache_dir() -> PathBuf {
 /// by the tray on every refresh.
 pub fn limits_path() -> PathBuf {
     cache_dir().join(LIMITS_FILE)
+}
+
+/// `<cache dir>/agy-limits.json`: written by the status-line hook on every
+/// Antigravity CLI turn, read by the tray on every refresh.
+pub fn agy_limits_path() -> PathBuf {
+    cache_dir().join(AGY_LIMITS_FILE)
 }
 
 /// The weekly limits' history, under [`cache_dir`]: one

@@ -88,7 +88,7 @@ impl SessionGroupCache {
     }
 }
 
-/// Whose usage a store holds. Both are kept in the one `usage.sqlite`, each
+/// Whose usage a store holds. All are kept in the one `usage.sqlite`, each
 /// file marked with its source: a store reads, reprices, rebuilds and guards
 /// against an empty discovery only its own, and their dedupe partitions (a
 /// session id with a message id) never meet.
@@ -99,6 +99,8 @@ pub enum Source {
     Claude,
     /// OpenAI Codex's rollouts; see [`crate::codex`].
     Codex,
+    /// Google Antigravity CLI (`agy`) transcripts; see [`crate::agy`].
+    Agy,
 }
 
 impl Source {
@@ -113,6 +115,7 @@ impl Source {
         match self {
             Source::Claude => crate::paths::Walk::new(crate::paths::is_transcript),
             Source::Codex => crate::paths::Walk::new(crate::codex::is_rollout),
+            Source::Agy => crate::paths::Walk::new(crate::agy::is_transcript),
         }
     }
 
@@ -122,6 +125,7 @@ impl Source {
         match self {
             Source::Claude => crate::paths::Walk::watched(crate::paths::is_transcript),
             Source::Codex => crate::paths::Walk::watched(crate::codex::is_rollout),
+            Source::Agy => crate::paths::Walk::watched(crate::agy::is_transcript),
         }
     }
 
@@ -135,17 +139,25 @@ impl Source {
             Source::Codex => crate::codex::codex_home()
                 .map(|home| crate::codex::codex_files_with(&home, walk))
                 .unwrap_or_default(),
+            Source::Agy => crate::agy::agy_home()
+                .map(|home| crate::agy::agy_files_with(&home, walk))
+                .unwrap_or_default(),
         }
     }
 
     /// The session group and project a file belongs to, as known before it is
-    /// read. A Codex rollout's project is its `session_meta.cwd`, filled in
-    /// once it is read.
+    /// read. A Codex rollout's project is its `session_meta.cwd`, and an
+    /// Antigravity transcript's is its conversation metadata's workspace URI,
+    /// filled in once it is read.
     pub(crate) fn group_of(self, path: &Path) -> (String, String) {
         match self {
             Source::Claude => crate::paths::extract_session_parts(path),
             Source::Codex => (
                 crate::codex::thread_of(path).unwrap_or_else(|| "unknown".to_owned()),
+                "unknown".to_owned(),
+            ),
+            Source::Agy => (
+                crate::agy::conversation_of(path).unwrap_or_else(|| "unknown".to_owned()),
                 "unknown".to_owned(),
             ),
         }

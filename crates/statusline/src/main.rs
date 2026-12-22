@@ -40,17 +40,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let now_ms = now_ms();
 
     if std::env::args().any(|arg| arg == "--hook") {
-        if let Ok(hook) = serde_json::from_str::<HookPayload>(&raw)
-            && let Some(session_id) = hook.session_id
-        {
-            bump_session_state(
-                &default_state_dir(),
-                &session_id,
-                hook.tool_name.as_deref(),
-                now_ms,
-            );
+        if let Ok(hook) = serde_json::from_str::<HookPayload>(&raw) {
+            if let Some(session_id) = hook.effective_session_id() {
+                bump_session_state(
+                    &default_state_dir(),
+                    session_id,
+                    hook.effective_tool_name(),
+                    now_ms,
+                );
+            }
+            if hook.is_agy() {
+                // Antigravity parses PostToolUse stdout strictly as protojson.
+                println!("{{}}");
+            }
         }
-        return Ok(()); // hooks must stay silent
+        return Ok(()); // Claude Code hooks must stay silent
     }
 
     let payload: StatusPayload = serde_json::from_str(&raw).unwrap_or_default();
@@ -62,11 +66,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let columns: Option<usize> = std::env::var("COLUMNS")
         .ok()
         .and_then(|c| c.parse().ok())
-        .filter(|&c| c > 0);
+        .filter(|&c| c > 0)
+        .or_else(|| payload.terminal_width.filter(|&w| w > 0));
 
     let session_state = payload
-        .session_id
-        .as_ref()
+        .effective_session_id()
         .and_then(|id| read_session_state(&default_state_dir(), id));
     // The repository's own HEAD first: the payload's worktree branch is the one
     // the worktree was made on, which a `git switch` inside it leaves behind.
@@ -78,17 +82,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|w| w.project_dir.clone())
         .or_else(|| dir.clone());
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    let auto_compact_window = resolve_auto_compact_window(project_dir.as_deref(), &home);
+    let auto_compact_window = if payload.is_agy() {
+        None
+    } else {
+        resolve_auto_compact_window(project_dir.as_deref(), &home)
+    };
 
     let gh = match (dir.as_deref(), branch.as_deref()) {
         (Some(dir), Some(branch)) => gh::load_and_refresh(dir, branch, now_ms),
         _ => None,
     };
 
-    let agent_name = payload
-        .session_id
-        .as_deref()
-        .and_then(|id| statusline::agent::session_name(&home, id));
+    let agent_name = if payload.is_agy() {
+        payload
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.name.clone())
+            .filter(|name| !name.is_empty())
+    } else {
+        payload
+            .effective_session_id()
+            .and_then(|id| statusline::agent::session_name(&home, id))
+    };
 
     let options = RenderOptions {
         hidden: flag(&args, "--hide")

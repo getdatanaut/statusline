@@ -31,6 +31,7 @@
 
 mod act;
 mod actions;
+mod agy_sessions;
 mod awake;
 mod cache_ttl;
 mod closed_window;
@@ -125,6 +126,9 @@ struct Flags {
     /// Print the open Codex threads as the sessions poll would see them, and
     /// exit. Read-only; for checking the detection against a live `codex`.
     dump_codex_sessions: bool,
+    /// Print the open Antigravity conversations as the sessions poll would see
+    /// them, and exit. Read-only; for checking against a live `agy`.
+    dump_agy_sessions: bool,
 }
 
 /// Parse `--dump-snapshot`/`--rebuild` out of an argument list (already
@@ -149,6 +153,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Flags {
             "--rebuild" => flags.rebuild = true,
             "--test-notification" => flags.test_notification = true,
             "--dump-codex-sessions" => flags.dump_codex_sessions = true,
+            "--dump-agy-sessions" => flags.dump_agy_sessions = true,
             _ => {}
         }
     }
@@ -175,13 +180,28 @@ fn dump_snapshot(rebuild: bool, provider: view_prefs::Provider) -> ! {
     let snapshot = match provider {
         view_prefs::Provider::Claude => Some(&snapshots.claude),
         view_prefs::Provider::Codex => snapshots.codex.as_ref(),
+        view_prefs::Provider::Agy => snapshots.agy.as_ref(),
         view_prefs::Provider::All => snapshots.all.as_ref(),
     };
     let Some(snapshot) = snapshot else {
-        eprintln!(
-            "sl-tray: no Codex home (set CODEX_HOME, or install Codex), so there is no {} snapshot",
-            provider.key()
-        );
+        match provider {
+            view_prefs::Provider::Codex => {
+                eprintln!(
+                    "sl-tray: no Codex home (set CODEX_HOME, or install Codex), so there is no codex snapshot"
+                );
+            }
+            view_prefs::Provider::Agy => {
+                eprintln!(
+                    "sl-tray: no Antigravity data dir (set AGY_DATA_DIR, or install agy), so there is no agy snapshot"
+                );
+            }
+            _ => {
+                eprintln!(
+                    "sl-tray: no extra provider installed (Codex or Antigravity), so there is no {} snapshot",
+                    provider.key()
+                );
+            }
+        }
         std::process::exit(1);
     };
     match serde_json::to_string_pretty(snapshot) {
@@ -251,11 +271,13 @@ fn stats_preview(mtm: MainThreadMarker, app: &NSApplication, args: &[String]) ->
     let width = args.get(4).and_then(|arg| arg.parse().ok());
     // Whose usage a dumped snapshot is, read off which limits it carries.
     let provider = match (
-        snapshot.codex_limits.is_some(),
         snapshot.rate_limits.is_some(),
+        snapshot.codex_limits.is_some(),
+        snapshot.agy_limits.is_some(),
     ) {
-        (true, true) => view_prefs::Provider::All,
-        (true, false) => view_prefs::Provider::Codex,
+        (true, true, _) | (true, _, true) | (_, true, true) => view_prefs::Provider::All,
+        (false, true, false) => view_prefs::Provider::Codex,
+        (false, false, true) => view_prefs::Provider::Agy,
         _ => view_prefs::Provider::Claude,
     };
     let window = stats::StatsWindow::preview(mtm, &snapshot, provider, width);
@@ -299,6 +321,25 @@ fn main() {
             std::process::exit(1);
         };
         for session in codex_sessions::CodexSessions::default().load(&home) {
+            println!(
+                "{}  {:?}  pid {:?}  {}  {:?}  idle since {:?}  context {:?}",
+                session.session_id,
+                session.activity,
+                session.pid,
+                session.cwd,
+                session.name,
+                session.last_activity_ms,
+                session.context.map(|c| c.percent.round())
+            );
+        }
+        std::process::exit(0);
+    }
+    if flags.dump_agy_sessions {
+        let Some(home) = sl_usage::agy::agy_home() else {
+            eprintln!("sl-tray: no Antigravity data dir");
+            std::process::exit(1);
+        };
+        for session in agy_sessions::AgySessions::default().load(&home) {
             println!(
                 "{}  {:?}  pid {:?}  {}  {:?}  idle since {:?}  context {:?}",
                 session.session_id,

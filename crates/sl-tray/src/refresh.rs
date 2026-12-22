@@ -22,11 +22,13 @@ use crate::snapshot::{
 /// ending -- and keeps the footer's "Updated" recent.
 const USAGE_BACKSTOP: u64 = 60;
 
-/// What the refresh keeps between runs: Claude Code's store, Codex's when a
-/// Codex home exists, and Codex's last-seen limits per rollout.
+/// What the refresh keeps between runs: Claude Code's store, Codex's and
+/// Antigravity's when their data directories exist, and Codex's last-seen
+/// limits per rollout.
 pub struct Stores {
     pub claude: UsageTotals,
     pub codex: Option<UsageTotals>,
+    pub agy: Option<UsageTotals>,
     codex_limits: CodexLimits,
     /// The usual week, learned for the weekly window resetting at the first
     /// field during the hour of the second: it is about finished weeks, so it
@@ -35,6 +37,8 @@ pub struct Stores {
     usual_week: Option<(i64, i64, Option<Vec<f64>>)>,
     /// The same for Codex's weekly window, from Codex's store.
     codex_usual_week: Option<(i64, i64, Option<Vec<f64>>)>,
+    /// The same for Antigravity's weekly window, from Antigravity's store.
+    agy_usual_week: Option<(i64, i64, Option<Vec<f64>>)>,
 }
 
 fn ring() {
@@ -42,18 +46,21 @@ fn ring() {
 }
 
 impl Stores {
-    /// The stores under the default directory, on one connection. Codex's is
-    /// opened only when a Codex home exists.
+    /// The stores under the default directory, on one connection. Codex's and
+    /// Antigravity's are opened only when their data directories exist.
     pub fn open_default() -> Self {
         let mut stores = Self {
             claude: UsageTotals::empty_for(&sl_usage::default_store_dir(), Source::Claude)
                 .ringing(ring),
             codex: None,
+            agy: None,
             codex_limits: CodexLimits::persisted(sl_core::paths::codex_limits_path()),
             usual_week: None,
             codex_usual_week: None,
+            agy_usual_week: None,
         };
         stores.open_codex_if(crate::view_prefs::codex_available());
+        stores.open_agy_if(crate::view_prefs::agy_available());
         stores
     }
 
@@ -71,6 +78,7 @@ impl Stores {
         let (store, learned) = match source {
             Source::Claude => (&self.claude, &mut self.usual_week),
             Source::Codex => (self.codex.as_ref()?, &mut self.codex_usual_week),
+            Source::Agy => (self.agy.as_ref()?, &mut self.agy_usual_week),
         };
         let hour = now_ms / HOUR_MS;
         let fresh = learned.as_ref().is_some_and(|(at, learned_in, _)| {
@@ -101,6 +109,13 @@ impl Stores {
             self.codex = Some(UsageTotals::empty_beside(&self.claude, Source::Codex).ringing(ring));
         }
     }
+
+    /// Open Antigravity's store when `installed` and it is not open yet.
+    fn open_agy_if(&mut self, installed: bool) {
+        if installed && self.agy.is_none() {
+            self.agy = Some(UsageTotals::empty_beside(&self.claude, Source::Agy).ringing(ring));
+        }
+    }
 }
 
 /// Refresh the stores and fold them into [`Snapshots`] as of now.
@@ -123,6 +138,7 @@ pub fn load_and_build(stores: &mut Stores, pricing: &PricingMap, rebuild: bool) 
         RefreshMode::Incremental
     };
     stores.open_codex_if(crate::view_prefs::codex_available());
+    stores.open_agy_if(crate::view_prefs::agy_available());
     stores.claude.refresh(pricing, mode);
     // Re-read every refresh: the status-line hook rewrites
     // `limits.json` on every Claude Code turn, and a capture loaded once at
@@ -138,12 +154,21 @@ pub fn load_and_build(stores: &mut Stores, pricing: &PricingMap, rebuild: bool) 
         }
         None => None,
     };
+    let agy_capture = match &mut stores.agy {
+        Some(agy) => {
+            agy.refresh(pricing, mode);
+            crate::limits::load_agy_capture()
+        }
+        None => None,
+    };
     let fold = std::time::Instant::now();
     let mut snapshots = build_snapshots(
         &stores.claude,
         stores.codex.as_ref(),
+        stores.agy.as_ref(),
         capture.as_ref(),
         codex_limits,
+        agy_capture.as_ref(),
         now,
     );
     attach_limit_history(
@@ -169,12 +194,23 @@ pub fn load_and_build(stores: &mut Stores, pricing: &PricingMap, rebuild: bool) 
         })
         .and_then(|window| window.resets_at_ms);
     let codex_weekly = stores.weekly_forecast(Source::Codex, codex_resets_at, now);
+    let agy_resets_at = snapshots
+        .agy
+        .as_ref()
+        .and_then(|snapshot| snapshot.agy_limits)
+        .and_then(|limits| limits.seven_day)
+        .and_then(|window| window.resets_at_ms);
+    let agy_weekly = stores.weekly_forecast(Source::Agy, agy_resets_at, now);
     if let Some(all) = &mut snapshots.all {
         all.weekly_forecast.clone_from(&weekly);
         all.codex_weekly_forecast.clone_from(&codex_weekly);
+        all.agy_weekly_forecast.clone_from(&agy_weekly);
     }
     if let Some(codex) = &mut snapshots.codex {
         codex.codex_weekly_forecast = codex_weekly;
+    }
+    if let Some(agy) = &mut snapshots.agy {
+        agy.agy_weekly_forecast = agy_weekly;
     }
     snapshots.claude.weekly_forecast = weekly;
     crate::trace(&format!(
@@ -227,6 +263,9 @@ pub fn spawn(shared: Shared, rebuild_first: bool) {
             if let Some(codex) = &snapshots.codex {
                 crate::trace(&format!("codex: {} records, today ${:.2}, limits {}", codex.record_count, codex.today.cost, codex.codex_limits.is_some()));
             }
+            if let Some(agy) = &snapshots.agy {
+                crate::trace(&format!("agy: {} records, today ${:.2}, limits {}", agy.record_count, agy.today.cost, agy.agy_limits.is_some()));
+            }
             let stats = stores.claude.last_refresh();
             let io = crate::diskio::sample();
             crate::trace(&format!(
@@ -275,13 +314,19 @@ mod tests {
         let mut stores = Stores {
             claude: UsageTotals::empty_for(dir.path(), Source::Claude),
             codex: None,
+            agy: None,
             codex_limits: CodexLimits::default(),
             usual_week: None,
             codex_usual_week: None,
+            agy_usual_week: None,
         };
         stores.open_codex_if(false);
         assert!(stores.codex.is_none(), "no Codex home: no store");
         stores.open_codex_if(true);
         assert!(stores.codex.is_some(), "a Codex home since: its store");
+        stores.open_agy_if(false);
+        assert!(stores.agy.is_none(), "no Antigravity home: no store");
+        stores.open_agy_if(true);
+        assert!(stores.agy.is_some(), "an Antigravity home since: its store");
     }
 }

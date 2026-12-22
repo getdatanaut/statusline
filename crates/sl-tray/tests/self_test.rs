@@ -83,6 +83,7 @@ impl Sandbox {
             .args(args)
             .env("HOME", self.base.join("home"))
             .env("CODEX_HOME", self.base.join("codex"))
+            .env("AGY_DATA_DIR", self.base.join("no-agy"))
             .env("XDG_CACHE_HOME", self.base.join("cache"))
             .env("CLAUDE_CONFIG_DIR", self.base.join("claude-config"))
             .env("SL_TRAY_DEFAULTS_SUITE", &self.suite)
